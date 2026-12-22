@@ -19,6 +19,9 @@ import { describe, it, expect } from 'vitest'
 import {
   TransactionType,
   encodeTx,
+  encodeTxSigned,
+  hash,
+  merkleRoot,
   toHex,
   type Block,
   type Transaction,
@@ -47,21 +50,25 @@ async function signedTransfer(
   return tx
 }
 
+const BASE_TIME = 1_700_000_000_000
+
+/** Which block a finalized header came from — see `byzantineBlock`. */
+const blockTag = (block: Block) => block.header.timestamp - BASE_TIME
+
 /**
  * A block a Byzantine leader hands out.
  *
- * `tag` fills `txRoot`, which makes two blocks distinguishable after the fact:
+ * `tag` offsets `timestamp`, which makes two blocks distinguishable after the fact:
  * it is part of the header (so it changes the consensus digest) and, unlike
  * `stateRoot`/`receiptRoot`, execution never overwrites it.
  */
-function byzantineBlock(
+async function byzantineBlock(
   number: bigint,
   proposer: Uint8Array,
   transactions: Transaction[],
   tag: number,
-): Block {
-  const txRoot = new Uint8Array(32)
-  txRoot.fill(tag)
+): Promise<Block> {
+  const txRoot = await merkleRoot(await Promise.all(transactions.map((tx) => hash(encodeTxSigned(tx)))))
   return {
     header: {
       number,
@@ -69,7 +76,7 @@ function byzantineBlock(
       stateRoot: new Uint8Array(32),
       txRoot,
       receiptRoot: new Uint8Array(32),
-      timestamp: 1_700_000_000_000,
+      timestamp: BASE_TIME + tag,
       proposer,
     },
     transactions,
@@ -98,8 +105,8 @@ async function equivocatingCluster(opts: { seed?: number } = {}) {
 
   // Two blocks that cannot both be true: same height, same sequence,
   // different transfers, therefore different post-state.
-  const blockA = byzantineBlock(1n, liar.publicKey, [await signedTransfer(funder, recipient, 10n, 0n)], 0xaa)
-  const blockB = byzantineBlock(1n, liar.publicKey, [await signedTransfer(funder, recipient, 500n, 0n)], 0xbb)
+  const blockA = await byzantineBlock(1n, liar.publicKey, [await signedTransfer(funder, recipient, 10n, 0n)], 0xaa)
+  const blockB = await byzantineBlock(1n, liar.publicKey, [await signedTransfer(funder, recipient, 500n, 0n)], 0xbb)
 
   return { orch, liar, blockA, blockB }
 }
@@ -134,7 +141,7 @@ describe('Byzantine proposer: 4-node cluster', () => {
 
     // Whatever was finalized, it was one block — not one per group.
     const tags = new Set(
-      [...orch.nodes.values()].flatMap((n) => n.finalizedBlocks.map((b) => b.header.txRoot[0])),
+      [...orch.nodes.values()].flatMap((n) => n.finalizedBlocks.map(blockTag)),
     )
     expect(tags.size).toBeLessThanOrEqual(1)
 
@@ -144,7 +151,7 @@ describe('Byzantine proposer: 4-node cluster', () => {
     expect(orch.nodes.get('b')!.finalizedBlocks).toHaveLength(0)
     expect(orch.nodes.get('c')!.finalizedBlocks).toHaveLength(1)
     expect(orch.nodes.get('d')!.finalizedBlocks).toHaveLength(1)
-    expect(orch.nodes.get('c')!.finalizedBlocks[0].header.txRoot[0]).toBe(0xbb)
+    expect(blockTag(orch.nodes.get('c')!.finalizedBlocks[0])).toBe(0xbb)
     expect(
       toHex(orch.nodes.get('c')!.finalizedBlocks[0].header.stateRoot),
     ).toBe(toHex(orch.nodes.get('d')!.finalizedBlocks[0].header.stateRoot))
@@ -193,7 +200,7 @@ describe('Byzantine proposer: 4-node cluster', () => {
       heightsBySeed.set(seed, noFork.heightsCompared ?? 0)
 
       const finalized = [...orch.nodes.values()].flatMap((n) => n.finalizedBlocks)
-      const tags = new Set(finalized.map((b) => b.header.txRoot[0]))
+      const tags = new Set(finalized.map(blockTag))
       expect(tags.size, `seed ${seed}: honest nodes finalized ${tags.size} distinct blocks`)
         .toBeLessThanOrEqual(1)
 

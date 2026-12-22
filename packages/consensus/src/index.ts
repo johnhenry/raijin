@@ -21,6 +21,7 @@ export type {
   PrepareMessage,
   CommitMessage,
   ViewChangeMessage,
+  PreparedCertificate,
   NewViewMessage,
   TxGossipMessage,
   GenesisRequestMessage,
@@ -30,7 +31,7 @@ export type {
 
 export { PBFTPhase } from './types.js'
 
-export { voteDigest, NO_BLOCK_DIGEST } from './vote.js'
+export { voteDigest, preparedDigest, NO_BLOCK_DIGEST } from './vote.js'
 export type { VotePhase, Vote } from './vote.js'
 
 export { encodeConsensusMessage, decodeConsensusMessage, codecTransport } from './wire.js'

@@ -94,6 +94,16 @@ export interface PrePrepareMessage {
    *  so a vote from a different chain or a different validator set fails to
    *  verify rather than arriving with its scope self-declared. */
   signature: Uint8Array
+  /**
+   * The VIEW-CHANGE quorum the leader entered `view` on, carried by the first
+   * proposal of every view after view 0 and empty otherwise. It is the proof
+   * that the leader re-proposed what it had to: each follower collects its own
+   * quorum, which may name a prepared block the leader never heard of (or the
+   * reverse), so it needs the leader's to tell an honest choice from an
+   * ignored certificate. Not covered by `signature` -- every entry carries its
+   * own, and ANY valid quorum for `view` is sufficient evidence.
+   */
+  viewChanges: ViewChangeMessage[]
 }
 
 export interface PrepareMessage {
@@ -122,13 +132,36 @@ export interface CommitMessage {
   signature: Uint8Array
 }
 
+/**
+ * Proof that a quorum PREPAREd `block` in `view`: the block itself plus the
+ * signed PREPAREs, so anyone can check it without trusting who sent it.
+ */
+export interface PreparedCertificate {
+  /** The view the block was prepared in. */
+  view: bigint
+  /** The sequence it was prepared at. */
+  sequence: bigint
+  /** The consensus digest of `block`, as proposed. */
+  digest: Uint8Array
+  /** The block as proposed, i.e. before execution filled in its
+   *  `stateRoot`/`receiptRoot`, so that it still hashes to `digest`. */
+  block: Block
+  /** PREPAREs for (`view`, `sequence`, `digest`) from `n - f` distinct validators. */
+  prepares: PrepareMessage[]
+}
+
 export interface ViewChangeMessage {
   type: 'view-change'
   newView: bigint
   sequence: bigint
+  /** The sender's latest prepared certificate -- kept even after the block is
+   *  finalized, since the new leader may not have finalized it -- or null if
+   *  it never prepared a block. */
+  prepared: PreparedCertificate | null
   from: Uint8Array
   /** Signature by `from` over `voteDigest({ phase: 'view-change', chainId,
-   *  epoch, view: newView, sequence, digest: NO_BLOCK_DIGEST })`. Verified
+   *  epoch, view: newView, sequence, digest: await preparedDigest(prepared) })`,
+   *  so a leader cannot strip or swap the certificate. Verified
    *  before counting toward a NEW-VIEW quorum. Replay of an old VIEW-CHANGE
    *  *within* one chain and epoch is stopped by the monotonic view check in
    *  the handler, not by the signature. */
@@ -162,9 +195,17 @@ export interface ConsensusSyncState {
   /**
    * The signed VIEW-CHANGE quorum that justifies `view` being the current
    * view. Empty for view 0 (the genesis view needs no justification —
-   * every node starts there).
+   * every node starts there). Each message carries its sender's prepared
+   * certificate, so the importing node can also check what the view's leader
+   * was obliged to re-propose.
    */
   viewChangeJustification: ViewChangeMessage[]
+  /**
+   * The exporting node's latest prepared certificate. A node that restarted
+   * has lost its own, and would otherwise tell the next view change that it
+   * never prepared anything.
+   */
+  prepared: PreparedCertificate | null
   /**
    * The sequence number of the round in flight, if `prePrepare` is set;
    * otherwise the exporting node's last *finalized* sequence (i.e. it was

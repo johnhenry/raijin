@@ -65,9 +65,11 @@ describe('Early PRE-PREPARE before the current round finishes: 4-node cluster', 
     // finalizing rounds without ever hearing from 'd' again -- and 'd' can
     // never reach a PREPARE quorum of its own (it only ever sees its own
     // vote plus the leader's, undelayed), so it stalls on whatever round is
-    // in flight when the delay goes up.
-    orch.network.addDelay(bKey, dKey, 20_000)
-    orch.network.addDelay(cKey, dKey, 20_000)
+    // in flight when the delay goes up. The delay stays under the 10s view
+    // timeout: past it d asks for a view change and, by design, no longer
+    // accepts votes for this view at all (raijin#68).
+    orch.network.addDelay(bKey, dKey, 5_000)
+    orch.network.addDelay(cKey, dKey, 5_000)
 
     // Round 2: a, b, c finalize it among themselves. d accepts the
     // PRE-PREPARE (over the undelayed a->d link) and sends its own PREPARE,
@@ -105,7 +107,7 @@ describe('Early PRE-PREPARE before the current round finishes: 4-node cluster', 
     // round 3 too, ending up in the exact same place as everyone else.
     orch.network.removeDelay(bKey, dKey)
     orch.network.removeDelay(cKey, dKey)
-    await orch.advanceTime(20_000)
+    await orch.advanceTime(5_000)
 
     expect(d.latestBlock, "d fully caught up").not.toBeNull()
     expect(d.latestBlock!.header.number).toBe(3n)

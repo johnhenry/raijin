@@ -9,11 +9,16 @@ import type {
   TimerHandle,
   PrepareMessage,
   CommitMessage,
+  PreparedCertificate,
+  ViewChangeMessage,
 } from '../src/types.js'
 import type { SignatureVerifier, Block } from '@johnhenry/raijin-core'
-import { hash, encodeBlockHeader } from '@johnhenry/raijin-core'
-import { voteDigest, NO_BLOCK_DIGEST, type VotePhase } from '../src/vote.js'
+import { hash, merkleRoot, encodeBlockHeader } from '@johnhenry/raijin-core'
+import { voteDigest, preparedDigest, type VotePhase } from '../src/vote.js'
 import { ValidatorSet } from '../src/validator-set.js'
+
+/** The `txRoot` of a block with no transactions. */
+export const EMPTY_TX_ROOT = await merkleRoot([])
 
 /** In-memory transport that connects multiple peers. Tracks pending async work. */
 export class MockNetwork {
@@ -245,6 +250,24 @@ export class DeterministicNetwork {
   }
 }
 
+/** A certificate that `signers` prepared `block`, each signing as itself. */
+export async function makeCertificate(opts: {
+  chainId: bigint
+  validators: ValidatorSet
+  signers: Uint8Array[]
+  view: bigint
+  sequence: bigint
+  block: Block
+}): Promise<PreparedCertificate> {
+  const { chainId, validators, signers, view, sequence, block } = opts
+  const digest = await hash(encodeBlockHeader(block.header))
+  const bytes = await voteDigest({ phase: 'prepare', chainId, epoch: await validators.epoch(), view, sequence, digest })
+  const prepares = await Promise.all(signers.map(async (from): Promise<PrepareMessage> => ({
+    type: 'prepare', view, sequence, digest, from, signature: await mockSign(from)(bytes),
+  })))
+  return { view, sequence, digest, block, prepares }
+}
+
 // ── Byzantine peers ───────────────────────────────────────────────────
 
 /**
@@ -369,12 +392,14 @@ export class ByzantinePeer {
     for (const to of targets) this.#transport.send(to, msg)
   }
 
-  /** A validly-signed PRE-PREPARE for `block`, sent only to `targets`. */
+  /** A validly-signed PRE-PREPARE for `block`, sent only to `targets`.
+   *  `viewChanges` is the quorum it claims to have entered `view` on. */
   async prePrepare(
     targets: Uint8Array[],
     view: bigint,
     sequence: bigint,
     block: Block,
+    viewChanges: ViewChangeMessage[] = [],
   ): Promise<Uint8Array> {
     const digest = await ByzantinePeer.digestOf(block)
     this.sendToAll(targets, {
@@ -385,6 +410,7 @@ export class ByzantinePeer {
       digest,
       from: this.publicKey,
       signature: await this.signVote('pre-prepare', view, sequence, digest),
+      viewChanges,
     })
     return digest
   }
@@ -423,19 +449,24 @@ export class ByzantinePeer {
     })
   }
 
-  /** A validly-signed VIEW-CHANGE, sent only to `targets`. */
+  /** A validly-signed VIEW-CHANGE carrying `prepared` (which need not be
+   *  genuine), sent only to `targets`. */
   async viewChange(
     targets: Uint8Array[],
     newView: bigint,
     sequence: bigint,
-  ): Promise<void> {
-    this.sendToAll(targets, {
+    prepared: PreparedCertificate | null = null,
+  ): Promise<ViewChangeMessage> {
+    const msg: ViewChangeMessage = {
       type: 'view-change',
       newView,
       sequence,
+      prepared,
       from: this.publicKey,
-      signature: await this.signVote('view-change', newView, sequence, NO_BLOCK_DIGEST),
-    })
+      signature: await this.signVote('view-change', newView, sequence, await preparedDigest(prepared)),
+    }
+    this.sendToAll(targets, msg)
+    return msg
   }
 
   /**

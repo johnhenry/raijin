@@ -26,9 +26,9 @@ import { describe, it, expect, beforeEach } from 'vitest'
 
 import { StateMachine, InMemoryStateStore, type Block } from '@johnhenry/raijin-core'
 import { PBFTConsensus, ValidatorSet, PBFTPhase } from '../src/index.js'
-import { voteDigest, NO_BLOCK_DIGEST } from '../src/vote.js'
-import type { ViewChangeMessage } from '../src/types.js'
-import { DeterministicNetwork, MockTimer, mockVerifier, mockSign, makeTestKey } from './helpers.js'
+import { voteDigest, preparedDigest } from '../src/vote.js'
+import type { PreparedCertificate, ViewChangeMessage } from '../src/types.js'
+import { DeterministicNetwork, MockTimer, mockVerifier, mockSign, makeTestKey, makeCertificate, EMPTY_TX_ROOT } from './helpers.js'
 
 function makeBlock(number: bigint, proposer: Uint8Array): Block {
   return {
@@ -36,7 +36,7 @@ function makeBlock(number: bigint, proposer: Uint8Array): Block {
       number,
       parentHash: new Uint8Array(32),
       stateRoot: new Uint8Array(32),
-      txRoot: new Uint8Array(32),
+      txRoot: EMPTY_TX_ROOT,
       receiptRoot: new Uint8Array(32),
       timestamp: Date.now(),
       proposer,
@@ -83,11 +83,12 @@ describe('PBFTConsensus sync/catch-up (issue #45)', () => {
   }
 
   /** A validly-signed VIEW-CHANGE from `key`, built the same way `PBFTConsensus` itself does. */
-  async function makeViewChange(key: Uint8Array, newView: bigint, sequence: bigint): Promise<ViewChangeMessage> {
+  async function makeViewChange(key: Uint8Array, newView: bigint, sequence: bigint, prepared: PreparedCertificate | null = null): Promise<ViewChangeMessage> {
     return {
       type: 'view-change',
       newView,
       sequence,
+      prepared,
       from: key,
       signature: await mockSign(key)(await voteDigest({
         phase: 'view-change',
@@ -95,7 +96,7 @@ describe('PBFTConsensus sync/catch-up (issue #45)', () => {
         epoch: await validators.epoch(),
         view: newView,
         sequence,
-        digest: NO_BLOCK_DIGEST,
+        digest: await preparedDigest(prepared),
       })),
     }
   }
@@ -220,6 +221,77 @@ describe('PBFTConsensus sync/catch-up (issue #45)', () => {
   })
 
   /**
+   * raijin#68: a VIEW-CHANGE now carries the sender's prepared certificate.
+   * A node that restarted has lost its own, so it takes over its peer's; and
+   * the view's justification and first proposal have to survive the trip
+   * intact for the rejoiner to check what the leader was obliged to propose.
+   */
+  describe('prepared certificates (raijin#68)', () => {
+    const certify = (block: Block, view = 0n) => makeCertificate({
+      chainId: TEST_CHAIN_ID, validators, signers: [key1, key3, key4], view, sequence: 1n, block,
+    })
+
+    it('hands over the certificate, the quorum naming it, and the round re-proposing it', async () => {
+      const certificate = await certify(makeBlock(1n, key1))
+      const leader = createPeer(key2)
+      leader.consensus.start()
+      network.createTransport(key1).send(key2, await makeViewChange(key1, 1n, 1n))
+      network.createTransport(key3).send(key2, await makeViewChange(key3, 1n, 1n, certificate))
+      network.createTransport(key4).send(key2, await makeViewChange(key4, 1n, 1n, certificate))
+      await network.drainAll()
+
+      const exported = leader.consensus.exportSyncState()
+      expect(exported.view).toBe(1n)
+      expect(exported.prePrepare?.digest).toEqual(certificate.digest)
+      expect(exported.prePrepare?.viewChanges).toHaveLength(3)
+
+      const rejoiner = createPeer(key4)
+      rejoiner.consensus.start()
+      await rejoiner.consensus.importSyncState({ ...exported, prepared: certificate })
+      expect(rejoiner.consensus.currentView).toBe(1n)
+      expect(rejoiner.consensus.phase).toBe(PBFTPhase.PrePrepared)
+      const again = rejoiner.consensus.exportSyncState()
+      expect(again.prepared).toEqual(certificate)
+      expect(again.viewChangeJustification).toEqual(exported.viewChangeJustification)
+
+      leader.consensus.stop()
+      rejoiner.consensus.stop()
+    })
+
+    it('ignores a forged certificate, and one older than its own', async () => {
+      const node = createPeer(key3)
+      node.consensus.start()
+      const base = { ...node.consensus.exportSyncState(), view: 0n }
+      const genuine = await certify(makeBlock(1n, key1))
+
+      await node.consensus.importSyncState({ ...base, prepared: { ...genuine, prepares: genuine.prepares.slice(1) } })
+      expect(node.consensus.exportSyncState().prepared).toBeNull()
+
+      const later = await certify(makeBlock(2n, key1))
+      await node.consensus.importSyncState({ ...base, prepared: later })
+      await node.consensus.importSyncState({ ...base, prepared: genuine })
+      expect(node.consensus.exportSyncState().prepared).toEqual(later)
+
+      node.consensus.stop()
+    })
+
+    it('refuses a justification whose certificate was tampered with', async () => {
+      const certificate = await certify(makeBlock(1n, key1))
+      const viewChangeJustification = [
+        await makeViewChange(key1, 1n, 1n),
+        await makeViewChange(key2, 1n, 1n),
+        { ...(await makeViewChange(key4, 1n, 1n, certificate)), prepared: null },
+      ]
+      const node = createPeer(key3)
+      node.consensus.start()
+      const base = node.consensus.exportSyncState()
+      await expect(node.consensus.importSyncState({ ...base, view: 1n, viewChangeJustification })).rejects.toThrow(/quorum/)
+      expect(node.consensus.currentView).toBe(0n)
+      node.consensus.stop()
+    })
+  })
+
+  /**
    * `whenIdle` (issue #47's smaller gap): `ValidatorNode.exportSyncState`
    * awaits this before snapshotting the state store, so a peer asking for a
    * sync while this node is mid-`applyBlock` doesn't get a half-applied
@@ -264,7 +336,7 @@ describe('PBFTConsensus sync/catch-up (issue #45)', () => {
         number: 1n,
         parentHash: new Uint8Array(32),
         stateRoot: new Uint8Array(32),
-        txRoot: new Uint8Array(32),
+        txRoot: EMPTY_TX_ROOT,
         receiptRoot: new Uint8Array(32),
         timestamp: Date.now(),
         proposer: key1,
@@ -343,7 +415,7 @@ describe('PBFTConsensus sync/catch-up (issue #45)', () => {
         number: 1n,
         parentHash: new Uint8Array(32),
         stateRoot: new Uint8Array(32),
-        txRoot: new Uint8Array(32),
+        txRoot: EMPTY_TX_ROOT,
         receiptRoot: new Uint8Array(32),
         timestamp: Date.now(),
         proposer: key1,

@@ -1,9 +1,9 @@
-import { describe, it, expect, beforeEach } from 'vitest'
+import { describe, it, expect, beforeEach, vi } from 'vitest'
 
 import { StateMachine, InMemoryStateStore, hash, encodeBlockHeader, blockHash, type Block } from '@johnhenry/raijin-core'
-import { PBFTConsensus, ValidatorSet, PBFTPhase, voteDigest, NO_BLOCK_DIGEST } from '../src/index.js'
-import type { NewViewMessage, PrePrepareMessage, ViewChangeMessage } from '../src/types.js'
-import { MockNetwork, DeterministicNetwork, MockTimer, mockVerifier, mockSign, makeTestKey } from './helpers.js'
+import { PBFTConsensus, ValidatorSet, PBFTPhase, voteDigest, preparedDigest } from '../src/index.js'
+import type { NewViewMessage, PrePrepareMessage, PreparedCertificate, ViewChangeMessage } from '../src/types.js'
+import { MockNetwork, DeterministicNetwork, MockTimer, mockVerifier, mockSign, makeTestKey, makeCertificate, EMPTY_TX_ROOT } from './helpers.js'
 
 /** Create a minimal valid block. */
 function makeBlock(number: bigint, proposer: Uint8Array): Block {
@@ -12,7 +12,7 @@ function makeBlock(number: bigint, proposer: Uint8Array): Block {
       number,
       parentHash: new Uint8Array(32),
       stateRoot: new Uint8Array(32),
-      txRoot: new Uint8Array(32),
+      txRoot: EMPTY_TX_ROOT,
       receiptRoot: new Uint8Array(32),
       timestamp: Date.now(),
       proposer,
@@ -70,13 +70,15 @@ async function makeViewChange(
   key: Uint8Array,
   newView: bigint,
   sequence: bigint,
+  prepared: PreparedCertificate | null = null,
 ): Promise<ViewChangeMessage> {
   return {
     type: 'view-change',
     newView,
     sequence,
+    prepared,
     from: key,
-    signature: await signVote(key, 'view-change', newView, sequence, NO_BLOCK_DIGEST),
+    signature: await signVote(key, 'view-change', newView, sequence, await preparedDigest(prepared)),
   }
 }
 
@@ -96,6 +98,7 @@ async function makePrePrepare(
     digest,
     from: key,
     signature: await signVote(key, 'pre-prepare', view, sequence, digest),
+    viewChanges: [],
   }
 }
 
@@ -499,6 +502,7 @@ describe('PBFTConsensus', () => {
           type: 'view-change' as const,
           newView,
           sequence,
+          prepared: null,
           from,
           signature: new Uint8Array(32).fill(0x42), // garbage — doesn't match any of them
         })),
@@ -663,7 +667,7 @@ describe('PBFTConsensus', () => {
   })
 
   describe('view-change prepared-certificate mitigation', () => {
-    it('rejects a conflicting re-proposal at an already-prepared sequence, but accepts the same block again', async () => {
+    it('rejects a conflicting re-proposal of a height the view-change quorum prepared, but accepts the same block again', async () => {
       // 4 validators, quorum = 3. p1 = key1 is leader for view 0.
       const p1 = createPeer(key1)
       p1.consensus.start()
@@ -687,10 +691,14 @@ describe('PBFTConsensus', () => {
 
       // Force a view change to view 1 via a genuine VIEW-CHANGE quorum
       // (key2, key3, key4 — distinct senders) BEFORE a COMMIT quorum is
-      // reached, so blockA is prepared but never committed.
+      // reached, so blockA is prepared but never committed. key3 prepared it
+      // and says so.
       const newView = 1n
+      const certificate = await makeCertificate({
+        chainId: TEST_CHAIN_ID, validators, signers: [key1, key2, key3], view: 0n, sequence: 1n, block: blockA,
+      })
       for (const key of [key2, key3, key4]) {
-        network.createTransport(key).send(key1, await makeViewChange(key, newView, 1n))
+        network.createTransport(key).send(key1, await makeViewChange(key, newView, 1n, key === key3 ? certificate : null))
       }
       await network.drainAll()
 
@@ -698,13 +706,14 @@ describe('PBFTConsensus', () => {
       expect(p1.consensus.phase).toBe(PBFTPhase.Idle) // view change wiped in-flight phase/prepares/commits
 
       // The new leader for view 1 is key2 (round-robin). It proposes a
-      // DIFFERENT block at the same sequence (1) — this must be rejected,
-      // since blockA was already validly prepared at that sequence.
+      // DIFFERENT block at the same height — this must be rejected, whatever
+      // sequence it uses, since blockA may already be finalized somewhere.
       const blockB = { ...blockA, header: { ...blockA.header, proposer: key3 } }
       const digestB = await computeDigest(blockB)
       const conflictingPrePrepare: PrePrepareMessage =
         await makePrePrepare(key2, 1n, 1n, blockB, digestB)
       network.createTransport(key2).send(key1, conflictingPrePrepare)
+      network.createTransport(key2).send(key1, await makePrePrepare(key2, 1n, 2n, blockB, digestB))
       await network.drainAll()
 
       expect(p1.consensus.phase).toBe(PBFTPhase.Idle) // rejected — did not move to pre-prepared
@@ -721,6 +730,66 @@ describe('PBFTConsensus', () => {
       p1.consensus.stop()
     })
   })
+
+  describe('a validator that asked to leave a view (raijin#68)', () => {
+    it('stops voting in it, and takes part again in the next one', async () => {
+      const p3 = createPeer(key3)
+      const sent: string[] = []
+      network.createTransport(key1).onMessage((_from, msg) => { sent.push(msg.type) })
+      p3.consensus.start()
+
+      p3.timer.advance(500)
+      await vi.waitFor(async () => {
+        await network.drainAll()
+        expect(sent).toEqual(['view-change'])
+      })
+
+      // The proposal and a full set of votes turn up late. Preparing the block
+      // now would contradict the VIEW-CHANGE, which said nothing about it.
+      const block = makeBlock(1n, key1)
+      const digest = await computeDigest(block)
+      network.createTransport(key1).send(key3, await makePrePrepare(key1, 0n, 1n, block, digest))
+      for (const type of ['prepare', 'commit'] as const) {
+        for (const from of [key1, key2, key4]) {
+          network.createTransport(from).send(key3, {
+            type, view: 0n, sequence: 1n, digest, from, signature: await signVote(from, type, 0n, 1n, digest),
+          })
+        }
+      }
+      // (`createTransport` alone does not register a receiver, so `sent` still
+      // sees everything p3 says.)
+      await network.drainAll()
+      expect(p3.consensus.phase).toBe(PBFTPhase.Idle)
+      expect(p3.consensus.exportSyncState().prepared).toBeNull()
+      expect(sent).toEqual(['view-change'])
+
+      for (const key of [key1, key2]) network.createTransport(key).send(key3, await makeViewChange(key, 1n, 0n))
+      await network.drainAll()
+      expect(p3.consensus.currentView).toBe(1n)
+      network.createTransport(key2).send(key3, await makePrePrepare(key2, 1n, 1n, block, digest))
+      await network.drainAll()
+      expect(p3.consensus.phase).toBe(PBFTPhase.PrePrepared)
+
+      p3.consensus.stop()
+    })
+
+    it('does not propose in it either', async () => {
+      const p1 = createPeer(key1)
+      p1.consensus.start()
+      p1.timer.advance(500)
+      await expect(p1.consensus.propose(makeBlock(1n, key1))).rejects.toThrow(/leaving the view/)
+      p1.consensus.stop()
+    })
+  })
+
+  it('refuses to propose a block whose txRoot does not match its transactions', async () => {
+    const p1 = createPeer(key1)
+    const block = makeBlock(1n, key1)
+    block.header.txRoot = new Uint8Array(32)
+    await expect(p1.consensus.propose(block)).rejects.toThrow(/txRoot/)
+    expect(p1.consensus.phase).toBe(PBFTPhase.Idle)
+  })
+
   // A PREPARE is broadcast to every peer. If it signs the same bytes a COMMIT
   // signs, then every peer holds a valid COMMIT from every prepared validator,
   // and the commit phase proves nothing. See issue #17.
@@ -903,7 +972,7 @@ describe('PBFTConsensus', () => {
 
       // Right sender, signature made by somebody else.
       network.createTransport(key1).send(key2, {
-        type: 'pre-prepare', view: 0n, sequence: 1n, block, digest, from: key1,
+        type: 'pre-prepare', view: 0n, sequence: 1n, block, digest, from: key1, viewChanges: [],
         signature: await signVote(key3, 'pre-prepare', 0n, 1n, digest),
       })
       await network.drainAll()
@@ -911,7 +980,7 @@ describe('PBFTConsensus', () => {
 
       // Right sender, garbage signature.
       network.createTransport(key1).send(key2, {
-        type: 'pre-prepare', view: 0n, sequence: 1n, block, digest, from: key1,
+        type: 'pre-prepare', view: 0n, sequence: 1n, block, digest, from: key1, viewChanges: [],
         signature: new Uint8Array(32).fill(0xcd),
       })
       await network.drainAll()

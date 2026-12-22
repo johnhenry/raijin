@@ -49,9 +49,34 @@ function checkVote(m: Record<string, unknown>, viewField: string): void {
   if (!isBytes(m.signature)) bad('signature must be bytes')
 }
 
+function checkBlock(b: unknown): void {
+  if (!isObj(b) || !isObj(b.header) || !Array.isArray(b.transactions)) bad('malformed block')
+}
+
+function checkPrepared(p: unknown): void {
+  if (p === null) return
+  if (!isObj(p)) bad('prepared must be a certificate or null')
+  if (!isBig(p.view)) bad('prepared.view must be a bigint')
+  if (!isBig(p.sequence)) bad('prepared.sequence must be a bigint')
+  if (!isBytes(p.digest)) bad('prepared.digest must be bytes')
+  checkBlock(p.block)
+  if (!Array.isArray(p.prepares)) bad('prepared.prepares must be an array')
+  for (const vote of p.prepares) {
+    if (!isObj(vote) || vote.type !== 'prepare') bad('prepared.prepares must hold prepare messages')
+    checkVote(vote, 'view')
+    if (!isBytes(vote.digest)) bad('digest must be bytes')
+  }
+}
+
 function checkViewChange(m: unknown): void {
   if (!isObj(m) || m.type !== 'view-change') bad('viewChanges must hold view-change messages')
   checkVote(m, 'newView')
+  checkPrepared(m.prepared)
+}
+
+function checkViewChanges(v: unknown): void {
+  if (!Array.isArray(v)) bad('viewChanges must be an array')
+  v.forEach(checkViewChange)
 }
 
 /** Shape-check a decoded value as a `ConsensusMessage` (throws `TypeError`). */
@@ -61,7 +86,8 @@ function assertConsensusMessage(m: unknown): asserts m is ConsensusMessage {
     case 'pre-prepare':
       checkVote(m, 'view')
       if (!isBytes(m.digest)) bad('digest must be bytes')
-      if (!isObj(m.block) || !isObj(m.block.header) || !Array.isArray(m.block.transactions)) bad('malformed block')
+      checkBlock(m.block)
+      checkViewChanges(m.viewChanges)
       return
     case 'prepare':
     case 'commit':
@@ -69,12 +95,11 @@ function assertConsensusMessage(m: unknown): asserts m is ConsensusMessage {
       if (!isBytes(m.digest)) bad('digest must be bytes')
       return
     case 'view-change':
-      checkVote(m, 'newView')
+      checkViewChange(m)
       return
     case 'new-view':
       if (!isBig(m.view)) bad('view must be a bigint')
-      if (!Array.isArray(m.viewChanges)) bad('viewChanges must be an array')
-      m.viewChanges.forEach(checkViewChange)
+      checkViewChanges(m.viewChanges)
       return
     case 'tx-gossip':
       if (!isObj(m.tx)) bad('tx must be an object')
