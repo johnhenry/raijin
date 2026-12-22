@@ -27,6 +27,7 @@ export type {
   GenesisRequestMessage,
   GenesisResponseMessage,
   ConsensusSyncState,
+  VoteStore,
 } from './types.js'
 
 export { PBFTPhase } from './types.js'

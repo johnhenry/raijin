@@ -23,7 +23,7 @@ import {
 } from '../../consensus/test/helpers.js'
 import { PartitionableNetwork } from './network/partitionable-network.js'
 import { SeededPRNG } from './network/seeded-prng.js'
-import type { GossipConfig } from '@johnhenry/raijin-validator'
+import type { CheckpointStore, GossipConfig } from '@johnhenry/raijin-validator'
 import { RaijinTestNode } from './nodes/raijin-test-node.js'
 import { ByzantineTestNode } from './nodes/byzantine-node.js'
 import { EventCollector } from './timeline/event-collector.js'
@@ -76,6 +76,7 @@ export class TestOrchestrator {
   /** Per-node view-change timeout override (see `addNode`'s `viewTimeout`
    *  option), applied both at `startAll()` and on any later restart. */
   #viewTimeouts = new Map<string, number>()
+  #checkpoints = new Map<string, CheckpointStore>()
   #gossip: GossipConfig | undefined
 
   constructor(opts?: { seed?: number; gossip?: GossipConfig }) {
@@ -105,9 +106,11 @@ export class TestOrchestrator {
    * `opts.viewTimeout` overrides this node's view-change timeout (see
    * `RaijinTestNodeConfig.viewTimeout`) — useful for tests that need to
    * exercise a view change without advancing the mock clock past the
-   * default 10s.
+   * default 10s. `opts.checkpoint` gives it durable memory (see
+   * `ValidatorNodeConfig.checkpoint`); `restartNode` and `restartNodeViaSync`
+   * do not use it, they bring back a node that has lost its disk.
    */
-  addNode(id: string, opts?: { viewTimeout?: number }): void {
+  addNode(id: string, opts?: { viewTimeout?: number; checkpoint?: CheckpointStore }): void {
     if (this.#built) throw new Error('Cannot add nodes after startAll()')
     const index = this.#nextIndex++
     const key = makeTestKey(index)
@@ -115,6 +118,7 @@ export class TestOrchestrator {
     this.#nodeKeys.set(id, key)
     this.#pendingNodes.push(id)
     if (opts?.viewTimeout !== undefined) this.#viewTimeouts.set(id, opts.viewTimeout)
+    if (opts?.checkpoint) this.#checkpoints.set(id, opts.checkpoint)
     this.events.record(id, 'lifecycle', 'node-registered', { index })
   }
 
@@ -157,6 +161,7 @@ export class TestOrchestrator {
           transport: this.network.createTransport(key),
           timer: this.timer,
           validators: validatorsCopy,
+          checkpoint: this.#checkpoints.get(id),
           blockTime: 2000,
           viewTimeout: this.#viewTimeouts.get(id),
           gossip: this.#gossip,

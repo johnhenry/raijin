@@ -10,6 +10,7 @@ import {
   MemoryKVBackend,
   equal,
   blockHash,
+  encodeMessage,
   type GenesisConfig,
 } from '@johnhenry/raijin-core'
 import { kvCheckpointStore } from '@johnhenry/raijin-validator'
@@ -86,6 +87,23 @@ describe('validator persistence', () => {
     const fresh = boot(disk, new MemoryKVBackend() /* empty checkpoint */, await PersistentStateStore.open(disk))
     await fresh.node.ready()
     expect(fresh.latestBlock).toBeNull()
+  })
+
+  it('still loads a checkpoint written before votes were part of it', async () => {
+    const disk = new MemoryKVBackend()
+    const cpDisk = new MemoryKVBackend()
+    const first = boot(disk, cpDisk, await PersistentStateStore.open(disk))
+    await first.node.ready()
+    first.start()
+    await mine(first, 0n)
+    first.stop()
+    await kvCheckpointStore(cpDisk).save(encodeMessage({ latestBlock: first.latestBlock, view: 0n }))
+
+    const second = boot(disk, cpDisk, await PersistentStateStore.open(disk))
+    await second.node.ready()
+    second.start()
+    await mine(second, 1n)
+    expect(second.latestBlock!.header.number).toBe(2n)
   })
 
   it('refuses a checkpoint that disagrees with the state store', async () => {
