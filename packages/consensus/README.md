@@ -126,9 +126,9 @@ A validator that restarts must not contradict what it voted for before ([#69](ht
 
 ### Changing the validator set
 
-`add` and `remove` may be called at any time, but the engine uses the new set only once its next block is final (or `seedFinalized` gives it one). Until then votes and certificates belong to the old set, and a change would hide a block that is already final somewhere.
+`add` and `remove` may be called at any time, but once started the engine uses the new set only when its next block is final (or `seedFinalized` gives it one). Until then votes and certificates belong to the old set, and a change would hide a block that is already final somewhere.
 
-- **Every node must make the same change at the same height**, for example in an `onBlockFinalized` handler for the block that decides it.
+- **Every node must make the same change at the same height**, for example in an `onBlockFinalized` handler for the block that decides it. There the change takes effect right away. One made later has to wait, and a node that restarts while it waits, before voting at that height, comes back with the new set too early: the others ignore it until that block is final and it has synced.
 - A removed validator should keep running until the others have finalized that block, since its vote still counts for it.
 - The engine works on a copy made with `all()`, so overriding methods in a `ValidatorSet` subclass has no effect on it.
 

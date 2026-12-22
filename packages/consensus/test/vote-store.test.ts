@@ -1,9 +1,9 @@
 /**
  * A validator that restarts must not contradict what it voted for (raijin#69).
  */
-import { describe, it, expect } from 'vitest'
-import { StateMachine, InMemoryStateStore, blockHash, equal, type Block } from '@johnhenry/raijin-core'
-import { PBFTConsensus, ValidatorSet, voteDigest, type ConsensusMessage, type VotePhase, type VoteStore } from '../src/index.js'
+import { describe, it, expect, vi } from 'vitest'
+import { StateMachine, InMemoryStateStore, blockHash, encodeBlockHeader, equal, type Block } from '@johnhenry/raijin-core'
+import { PBFTConsensus, ValidatorSet, voteDigest, preparedDigest, type ConsensusMessage, type VotePhase, type VoteStore } from '../src/index.js'
 import { MockTimer, mockVerifier, mockSign, makeTestKey, EMPTY_TX_ROOT } from './helpers.js'
 
 const keys = [1, 2, 3, 4, 5].map(makeTestKey)
@@ -34,7 +34,7 @@ class Disk implements VoteStore {
 }
 
 /** One real engine. The rest of the network is the test. */
-async function boot(identity: Uint8Array, voteStore?: VoteStore, members = old) {
+async function boot(identity: Uint8Array, voteStore?: VoteStore, members = old, tip?: Block) {
   let handler: (from: Uint8Array, msg: ConsensusMessage) => unknown = () => {}
   const sent: ConsensusMessage[] = []
   const timer = new MockTimer()
@@ -50,6 +50,7 @@ async function boot(identity: Uint8Array, voteStore?: VoteStore, members = old) 
     sign: mockSign(identity),
     verify: mockVerifier,
   })
+  if (tip) await engine.seedFinalized(tip)
   await engine.restore()
   engine.start()
   const receive = async (msg: ConsensusMessage & { from: Uint8Array }) => { await handler(msg.from, msg) }
@@ -190,5 +191,125 @@ describe('a change to the validator set', () => {
     expect(equal(node.engine.currentLeader, a)).toBe(true)
     await node.engine.seedFinalized(block(1, 7n))
     expect(equal(node.engine.currentLeader, b)).toBe(true)
+  })
+
+  /** Deliver everything `node` needs from the others to finalize `of`. */
+  const finalize = async (node: Awaited<ReturnType<typeof boot>>, of: Block) => {
+    for (const type of ['prepare', 'commit'] as const) {
+      for (const from of [a, c, d]) void node.receive(await vote(from, type, of))
+      await settle()
+    }
+  }
+  const swap = (validators: ValidatorSet) => { validators.remove(a); validators.add(e) }
+
+  it('takes effect at once before the engine has started', async () => {
+    const validators = new ValidatorSet([a])
+    const engine = new PBFTConsensus({
+      identity: a, chainId: 1n, validators, timer: new MockTimer(),
+      transport: { broadcast() {}, send() {}, onMessage() {} },
+      stateMachine: new StateMachine(new InMemoryStateStore(), mockVerifier, { chainId: 1n } as never),
+      sign: mockSign(a), verify: mockVerifier,
+    })
+    const final: Block[] = []
+    engine.onBlockFinalized((f) => final.push(f))
+    for (const key of [b, c, d]) validators.add(key)
+    engine.start()
+    await engine.propose(block(333))
+    expect(final).toEqual([]) // one of four is no quorum
+  })
+
+  it('is not undone by a record saved while the block was being finalized', async () => {
+    const disk = new Disk()
+    const node = await boot(b, disk)
+    let tip: Block | null = null
+    node.engine.onBlockFinalized((f) => { tip = f; swap(node.validators) })
+    const final = block(333)
+    const commits = await Promise.all([a, c, d].map((from) => vote(from, 'commit', final)))
+    await node.receive(await proposal(final))
+    for (const from of [a, c, d]) await node.receive(await vote(from, 'prepare', final))
+
+    // The view timer runs out while the final block is being hashed.
+    const digest = crypto.subtle.digest.bind(crypto.subtle)
+    const spy = vi.spyOn(crypto.subtle, 'digest').mockImplementation(((alg: string, data: Uint8Array) => {
+      if (node.engine.phase === 'committed' && equal(new Uint8Array(data), encodeBlockHeader(final.header))) {
+        queueMicrotask(() => node.timer.advance(10000))
+      }
+      return digest(alg, data as BufferSource)
+    }) as never)
+    try {
+      for (const msg of commits) await node.receive(msg)
+      await settle()
+    } finally {
+      spy.mockRestore()
+    }
+    expect(equal(node.engine.currentLeader, b)).toBe(true)
+
+    const after = await boot(b, disk, next, tip!)
+    expect(equal(after.engine.currentLeader, b)).toBe(true)
+  })
+
+  it('does not reach votes on the old block that are still being saved', async () => {
+    const disk = new Disk()
+    const held: (() => void)[] = []
+    const node = await boot(b, {
+      load: () => disk.load(),
+      save: async (r) => { await new Promise<void>((resolve) => { held.push(resolve) }); await disk.save(r) },
+    })
+    node.engine.onBlockFinalized(() => swap(node.validators))
+    const final = block(333)
+    const [prepare, commit] = [await vote(b, 'prepare', final), await vote(b, 'commit', final)]
+    void node.receive(await proposal(final))
+    await settle()
+    await finalize(node, final) // without b's own votes
+    expect(node.votes()).toEqual([])
+    expect(equal(node.engine.currentLeader, b)).toBe(true)
+
+    for (let i = 0; i < 4; i++) { held.shift()?.(); await settle() }
+    expect(node.sent).toEqual([prepare, commit]) // signed for the set that decided the block
+  })
+
+  it('does not lose the quorum for a view it was about to enter', async () => {
+    const node = await boot(b)
+    node.engine.onBlockFinalized(() => swap(node.validators))
+    const final = block(333)
+    const digest = await preparedDigest(null)
+    const epoch = await new ValidatorSet(old).epoch()
+    const requests = await Promise.all([a, c, d].map(async (from) => ({
+      type: 'view-change', newView: 1n, sequence: 1n, prepared: null, from,
+      signature: await mockSign(from)(await voteDigest({ phase: 'view-change', chainId: 1n, epoch, view: 1n, sequence: 1n, digest })),
+    }) as const))
+    await node.receive(await proposal(final))
+    for (const from of [a, c]) await node.receive(await vote(from, 'prepare', final))
+    await node.receive(await vote(a, 'commit', final))
+    for (const msg of requests.slice(1)) await node.receive(msg)
+    const last = await vote(c, 'commit', final)
+
+    // The third request arrives while the block is being applied.
+    const apply = StateMachine.prototype.applyBlock
+    const spy = vi.spyOn(StateMachine.prototype, 'applyBlock').mockImplementation(async function (this: StateMachine, f) {
+      void node.receive(requests[0])
+      await settle()
+      return apply.call(this, f)
+    })
+    try {
+      await node.receive(last)
+      await settle()
+    } finally {
+      spy.mockRestore()
+    }
+    expect(node.engine.currentView).toBe(1n)
+    const announced = node.sent.find((m) => m.type === 'new-view')
+    expect(announced?.type === 'new-view' && announced.viewChanges.length).toBe(3)
+  })
+
+  it('does not stop it from asking for the next view', async () => {
+    const node = await boot(b, new Disk())
+    node.timer.advance(10000) // it saves that it asks for view 1 ...
+    swap(node.validators)
+    await node.engine.seedFinalized(block(1, 7n)) // ... and is given a final block
+    await settle()
+    node.timer.advance(20000)
+    await settle()
+    expect(node.votes()).toEqual(['view-change'])
   })
 })

@@ -92,9 +92,9 @@ export interface PBFTConfig {
   chainId: bigint
   /**
    * The validator set. It may be changed with `add`/`remove` at any time, but
-   * the engine goes on using the set it has until its next block is final.
-   * Every node has to make the same change at the same height, for example in
-   * an `onBlockFinalized` handler.
+   * once started the engine goes on using the set it has until its next block
+   * is final. Every node has to make the same change at the same height, for
+   * example in an `onBlockFinalized` handler.
    */
   validators: ValidatorSet
   /** Network transport for sending/receiving messages. */
@@ -203,6 +203,9 @@ export class PBFTConsensus {
   /** The set in use. A copy: `#configuredValidators` may change mid-round. */
   #validators: ValidatorSet
   #configuredValidators: ValidatorSet
+  /** Whether `#validators` has to stay as it is until the next final block:
+   *  from `start()` on, or from the vote record this node came back with. */
+  #validatorsFixed = false
   #transport: NetworkTransport
   #timer: ConsensusTimer
   #stateMachine: StateMachine
@@ -427,6 +430,7 @@ export class PBFTConsensus {
       // the node comes back configured with another.
       if (record.finalized >= this.#lastFinalizedNumber) {
         this.#validators = new ValidatorSet(record.validators)
+        this.#validatorsFixed = true
       }
       if (record.prepared && await this.#verifyCertificate(record.prepared, record.view + 1n)) {
         this.#prepared = record.prepared
@@ -441,6 +445,8 @@ export class PBFTConsensus {
     if (this.#voteStore && !this.#restored) {
       throw new Error('PBFTConsensus: call restore() before start() when using a voteStore')
     }
+    if (!this.#validatorsFixed) this.#adoptValidators()
+    this.#validatorsFixed = true
     this.#running = true
     this.#startViewTimer()
 
@@ -513,16 +519,16 @@ export class PBFTConsensus {
     this.#transport.broadcast(msg)
 
     // Leader also sends PREPARE so other peers can count it
-    if (!(await this.#sendPrepare(view, sequence, digest))) return
+    const prepare = await this.#signVote('prepare', view, sequence, digest)
+    if (!(await this.#sendPrepare(view, sequence, digest, prepare))) return
 
     // Reset view timer (we're making progress)
     this.#resetViewTimer()
   }
 
-  /** Broadcast and count this node's own PREPARE. False if the node left the
-   *  view while signing, in which case nothing was sent. */
-  async #sendPrepare(view: bigint, sequence: bigint, digest: Uint8Array): Promise<boolean> {
-    const signature = await this.#signVote('prepare', view, sequence, digest)
+  /** Broadcast and count this node's own PREPARE. False if the node has left
+   *  the view meanwhile, in which case nothing was sent. */
+  async #sendPrepare(view: bigint, sequence: bigint, digest: Uint8Array, signature: Uint8Array): Promise<boolean> {
     if (!this.#votesIn(view)) return false
     const prepare: PrepareMessage = { type: 'prepare', view, sequence, digest, from: this.#identity, signature }
     this.#transport.broadcast(prepare)
@@ -829,8 +835,11 @@ export class PBFTConsensus {
     this.#viewOpened = true
     this.#vote = { view: msg.view, number: msg.block.header.number, digest }
 
+    // Sign before saving: that can take long enough for the round to finish
+    // without us, and the vote belongs to the set that is deciding it.
+    const signature = await this.#signVote('prepare', msg.view, msg.sequence, digest)
     if (!(await this.#remember())) return
-    if (!(await this.#sendPrepare(msg.view, msg.sequence, digest))) return
+    if (!(await this.#sendPrepare(msg.view, msg.sequence, digest, signature))) return
 
     // Now that we know (view, sequence), replay any PREPARE/COMMIT that
     // arrived for it before we did — see `#pendingPrepares`/`#pendingCommits`.
@@ -1106,10 +1115,11 @@ export class PBFTConsensus {
 
   /**
    * Switch to the configured validator set, if it has changed. Only called when
-   * a block has become final. Signatures made under one set mean nothing to
-   * another, so in the middle of a round the change would hide a block that is
-   * already final somewhere. Everything collected under the old set goes, the
-   * certificate included: its block is final for everyone who has switched.
+   * a block has become final, or before the engine first starts. Signatures
+   * made under one set mean nothing to another, so in the middle of a round the
+   * change would hide a block that is already final somewhere. Everything
+   * collected under the old set goes, the certificate included: its block is
+   * final for everyone who has switched.
    */
   #adoptValidators(): void {
     const next = this.#configuredValidators.all()
@@ -1165,10 +1175,9 @@ export class PBFTConsensus {
       prepares: [...this.#prepares.get(this.#roundKey(sequence, digest))!.values()],
     })
 
-    if (!(await this.#remember())) return
-
-    // Sign the digest and send COMMIT
+    // Sign the digest and send COMMIT (signed before saving, like a PREPARE)
     const signature = await this.#signVote('commit', view, sequence, digest)
+    if (!(await this.#remember())) return
     if (!this.#votesIn(view)) return
     const commit: CommitMessage = { type: 'commit', view, sequence, digest, from: this.#identity, signature }
     this.#transport.broadcast(commit)
@@ -1275,9 +1284,13 @@ export class PBFTConsensus {
     // using the placeholder-zeroed header here would compute a hash the
     // real chain never produces, and the very next block would then fail
     // this same parent-hash check.
+    //
+    // Nothing may run between this and `#adoptValidators` below: a vote record
+    // saved there would pair the new height with the old set.
+    const finalizedHash = await blockHash(block)
     this.#lastFinalizedNumber = block.header.number
     this.#lastFinalizedDigest = digest
-    this.#lastFinalizedHash = await blockHash(block)
+    this.#lastFinalizedHash = finalizedHash
 
     const finalizedSequence = this.#sequence
 
@@ -1343,7 +1356,10 @@ export class PBFTConsensus {
     const digest = await preparedDigest(prepared)
     const signature = await this.#signVote('view-change', newView, sequence, digest)
     if (!this.#running || this.#view >= newView) return
-    if (this.#validators !== validators) return // a block became final meanwhile
+    if (this.#validators !== validators) { // a block became final meanwhile
+      this.#armViewChangeRetry(newView)
+      return
+    }
     const msg: ViewChangeMessage = {
       type: 'view-change',
       newView,
@@ -1407,19 +1423,22 @@ export class PBFTConsensus {
    * `mayPropose` false suppresses the re-proposal (see `importSyncState`).
    */
   async #doViewChange(newView: bigint, mayPropose = true): Promise<void> {
+    // Taken before the wait below, which can end in a change of validators and
+    // then clears `#viewChanges`. Peers still on this height can use it.
+    const justifying = this.#viewChanges.get(newView.toString())
+
     // A block that reached its COMMIT quorum is decided; let it finish
     // applying before the round it belongs to is cleared.
     if (this.#applyingBlock) await this.whenIdle()
     if (newView <= this.#view) return
 
-    // Capture the quorum that justifies `newView` before `#viewChanges` is
+    // Keep the quorum that justifies `newView`, because `#viewChanges` is
     // cleared below — this is the durable copy `exportSyncState` hands to a
     // rejoining/behind peer (see `#viewJustification`'s docs). Populated
     // either by a quorum won live through `#handleViewChange`, or (for
     // `importSyncState`) by the externally-supplied quorum it seeds into
     // `#viewChanges` after independently verifying it — both are real,
     // verified quorums by the time they reach here.
-    const justifying = this.#viewChanges.get(newView.toString())
     this.#viewJustification = justifying ? [...justifying.values()] : []
 
     // Announce the completed view change (raijin#53): previously nothing
