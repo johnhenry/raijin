@@ -19,10 +19,16 @@
  *   them overlaps any COMMIT quorum in an honest validator, so a block that may
  *   have been finalized is always named; the new leader must re-propose it and
  *   followers refuse anything else (see `permits`).
+ *
+ * Both rest on two things staying true for as long as a height is undecided
+ * (raijin#69):
+ * - A validator remembers its votes, across restarts too (see `voteStore`).
+ * - The validator set stays the same: a change waits for the next final block
+ *   (see `#adoptValidators`).
  */
 
 import type { Block, StateMachine, TransactionReceipt, SignatureVerifier } from '@johnhenry/raijin-core'
-import { hash, merkleRoot, encodeReceipt, encodeBlockHeader, encodeTxSigned, equal, toHex, blockHash } from '@johnhenry/raijin-core'
+import { hash, merkleRoot, encodeReceipt, encodeBlockHeader, encodeTxSigned, equal, toHex, blockHash, encodeMessage, decodeMessage } from '@johnhenry/raijin-core'
 import { ValidatorSet } from './validator-set.js'
 import { voteDigest, preparedDigest, type VotePhase } from './vote.js'
 import type {
@@ -37,6 +43,7 @@ import type {
   NewViewMessage,
   PreparedCertificate,
   ConsensusSyncState,
+  VoteStore,
 } from './types.js'
 import { PBFTPhase } from './types.js'
 
@@ -83,7 +90,12 @@ export interface PBFTConfig {
    * Every vote signature covers it (see `voteDigest`).
    */
   chainId: bigint
-  /** The validator set. */
+  /**
+   * The validator set. It may be changed with `add`/`remove` at any time, but
+   * the engine goes on using the set it has until its next block is final.
+   * Every node has to make the same change at the same height, for example in
+   * an `onBlockFinalized` handler.
+   */
   validators: ValidatorSet
   /** Network transport for sending/receiving messages. */
   transport: NetworkTransport
@@ -109,6 +121,32 @@ export interface PBFTConfig {
    * round, another chain, or across a membership change.
    */
   verify: SignatureVerifier
+  /**
+   * Durable memory of this node's votes. With it, call `restore()` before
+   * `start()`. Without it, a restarted validator can contradict its own votes,
+   * and has to be counted among the `f` faulty ones (raijin#69).
+   */
+  voteStore?: VoteStore
+}
+
+/** What a `voteStore` record holds. */
+interface VoteRecord {
+  view: bigint
+  viewChangeTarget: bigint
+  viewJustification: ViewChangeMessage[]
+  sequence: bigint
+  vote: Vote | null
+  prepared: PreparedCertificate | null
+  /** Last finalized block number, and the set in use for the one after it. */
+  finalized: bigint
+  validators: Uint8Array[]
+}
+
+/** The block this node proposed or PREPAREd last. */
+interface Vote {
+  view: bigint
+  number: bigint
+  digest: Uint8Array
 }
 
 /** The certificate for block `number` prepared in the highest view, if any. */
@@ -162,7 +200,9 @@ export class PBFTConsensus {
   #identity: Uint8Array
   #identityHex: string
   #chainId: bigint
+  /** The set in use. A copy: `#configuredValidators` may change mid-round. */
   #validators: ValidatorSet
+  #configuredValidators: ValidatorSet
   #transport: NetworkTransport
   #timer: ConsensusTimer
   #stateMachine: StateMachine
@@ -170,6 +210,10 @@ export class PBFTConsensus {
   #verify: SignatureVerifier
   #blockTime: number
   #viewTimeout: number
+  #voteStore: VoteStore | null
+  #restored = false
+  /** The last write to `#voteStore`; they go one at a time, in order. */
+  #saving: Promise<unknown> = Promise.resolve()
 
   // ── State ──
   #view = 0n
@@ -183,6 +227,8 @@ export class PBFTConsensus {
    * sent (raijin#68).
    */
   #viewChangeTarget = 0n
+  /** At most one block per view and height may get this node's vote. */
+  #vote: Vote | null = null
   /**
    * Whether this view's first proposal has been seen (or made). Until then the
    * node cannot tell which sequence the leader will use, and a leader still
@@ -269,8 +315,6 @@ export class PBFTConsensus {
    * one left that can tell the next leader the block exists.
    */
   #prepared: PreparedCertificate | null = null
-  /** The validator-set epoch `#prepared` was signed under. */
-  #preparedEpoch: Promise<Uint8Array> | null = null
   /**
    * The number and canonical hash (see `blockHash`) of the last block this
    * node has actually applied to its state machine — this node's own view
@@ -346,7 +390,9 @@ export class PBFTConsensus {
     this.#identity = config.identity
     this.#identityHex = toHex(config.identity)
     this.#chainId = config.chainId
-    this.#validators = config.validators
+    this.#configuredValidators = config.validators
+    this.#validators = new ValidatorSet(config.validators.all())
+    this.#voteStore = config.voteStore ?? null
     this.#transport = config.transport
     this.#timer = config.timer
     this.#stateMachine = config.stateMachine
@@ -361,9 +407,40 @@ export class PBFTConsensus {
 
   // ── Public API ──────────────────────────────────────────────────────
 
+  /**
+   * Load what this node voted for before it stopped. Needed once, before
+   * `start()`, if there is a `voteStore`. Call `seedFinalized` first if the
+   * node resumes from a finalized block.
+   */
+  async restore(): Promise<void> {
+    if (this.#restored || !this.#voteStore) return
+    const bytes = await this.#voteStore.load()
+    if (bytes) {
+      const record = decodeMessage<VoteRecord>(bytes)
+      this.#view = record.view
+      this.#viewChangeTarget = record.viewChangeTarget
+      this.#viewJustification = record.viewJustification
+      this.#sequence = record.sequence
+      this.#vote = record.vote
+      this.#viewOpened = record.view === 0n || record.vote?.view === record.view
+      // The height it was working on keeps the set it was started with, even if
+      // the node comes back configured with another.
+      if (record.finalized >= this.#lastFinalizedNumber) {
+        this.#validators = new ValidatorSet(record.validators)
+      }
+      if (record.prepared && await this.#verifyCertificate(record.prepared, record.view + 1n)) {
+        this.#prepared = record.prepared
+      }
+    }
+    this.#restored = true
+  }
+
   /** Start the consensus engine. */
   start(): void {
     if (this.#running) return
+    if (this.#voteStore && !this.#restored) {
+      throw new Error('PBFTConsensus: call restore() before start() when using a voteStore')
+    }
     this.#running = true
     this.#startViewTimer()
 
@@ -388,6 +465,9 @@ export class PBFTConsensus {
     const digest = await hash(this.#serializeBlockHeader(block))
     if (!(await hasValidBody(block))) throw new Error('Block txRoot does not match its transactions')
     this.#assertCanPropose() // the view may have moved on while hashing
+    if (!this.#mayVoteFor(block.header.number, digest)) {
+      throw new Error(`Already voted for another block ${block.header.number} in view ${this.#view}`)
+    }
 
     this.#sequence++
     await this.#openRound(block, digest)
@@ -412,6 +492,8 @@ export class PBFTConsensus {
     this.#pendingBlock = block
     this.#pendingDigest = digest
     this.#phase = PBFTPhase.PrePrepared
+    this.#vote = { view, number: block.header.number, digest }
+    if (!(await this.#remember())) return
 
     // Broadcast PRE-PREPARE, signed so that acceptance does not rest on the
     // transport's `from` alone.
@@ -523,6 +605,8 @@ export class PBFTConsensus {
    * to regress a node's own, already-more-current view of the chain,
    * e.g. if this is called with a stale snapshot after this node has
    * already finalized further on its own.
+   *
+   * A pending change to the validator set takes effect here as well.
    */
   async seedFinalized(block: Block): Promise<void> {
     // Block 0 (genesis) is the one case where `number === lastFinalized`
@@ -533,6 +617,7 @@ export class PBFTConsensus {
     if (block.header.number === this.#lastFinalizedNumber && block.header.number !== 0n) return
     this.#lastFinalizedNumber = block.header.number
     this.#lastFinalizedDigest = null
+    this.#adoptValidators()
     this.#lastFinalizedHash = await blockHash(block)
   }
 
@@ -732,6 +817,8 @@ export class PBFTConsensus {
     // the same as if the leader had never proposed at all.
     if (msg.block.header.number !== this.#lastFinalizedNumber + 1n) return
     if (!equal(msg.block.header.parentHash, this.#lastFinalizedHash)) return
+    // We may have voted in this view before a restart.
+    if (!this.#mayVoteFor(msg.block.header.number, digest)) return
 
     // Accept the proposal
     this.#pendingBlock = msg.block
@@ -740,7 +827,9 @@ export class PBFTConsensus {
     this.#sequence = msg.sequence
     this.#phase = PBFTPhase.PrePrepared
     this.#viewOpened = true
+    this.#vote = { view: msg.view, number: msg.block.header.number, digest }
 
+    if (!(await this.#remember())) return
     if (!(await this.#sendPrepare(msg.view, msg.sequence, digest))) return
 
     // Now that we know (view, sequence), replay any PREPARE/COMMIT that
@@ -768,10 +857,12 @@ export class PBFTConsensus {
    * re-proposes it. Nothing is executed again. The view timer keeps running:
    * for this node it is not progress.
    */
-  async #revoteFinalized({ view, sequence, digest }: PrePrepareMessage): Promise<void> {
+  async #revoteFinalized({ view, sequence, digest, block }: PrePrepareMessage): Promise<void> {
     this.#sequence = sequence
     this.#viewOpened = true
     this.#takeBuffered(view, sequence)
+    this.#vote = { view, number: block.header.number, digest }
+    if (!(await this.#remember())) return
 
     for (const type of ['prepare', 'commit'] as const) {
       const signature = await this.#signVote(type, view, sequence, digest)
@@ -977,7 +1068,59 @@ export class PBFTConsensus {
       if (ahead < 0n || (ahead === 0n && cert.view <= current.view)) return
     }
     this.#prepared = cert
-    this.#preparedEpoch = this.#validators.epoch()
+  }
+
+  // ── Vote memory (raijin#69) ─────────────────────────────────────────
+
+  /** Whether voting for this block would contradict a vote already cast in the
+   *  current view. */
+  #mayVoteFor(number: bigint, digest: Uint8Array): boolean {
+    const last = this.#vote
+    if (!last || last.view !== this.#view || number > last.number) return true
+    return number === last.number && equal(digest, last.digest)
+  }
+
+  /**
+   * Make this node's votes durable. Awaited before anything is sent that a
+   * restarted node must not contradict: a proposal, PREPARE, COMMIT or
+   * VIEW-CHANGE. False if that failed, in which case it must not be sent.
+   */
+  async #remember(): Promise<boolean> {
+    const store = this.#voteStore
+    if (!store) return true
+    const record: VoteRecord = {
+      view: this.#view,
+      viewChangeTarget: this.#viewChangeTarget,
+      viewJustification: this.#viewJustification,
+      sequence: this.#sequence,
+      vote: this.#vote,
+      prepared: this.#prepared,
+      finalized: this.#lastFinalizedNumber,
+      validators: this.#validators.all(),
+    }
+    const bytes = encodeMessage(record)
+    const saved = this.#saving.then(() => store.save(bytes)).then(() => true, () => false)
+    this.#saving = saved
+    return saved
+  }
+
+  /**
+   * Switch to the configured validator set, if it has changed. Only called when
+   * a block has become final. Signatures made under one set mean nothing to
+   * another, so in the middle of a round the change would hide a block that is
+   * already final somewhere. Everything collected under the old set goes, the
+   * certificate included: its block is final for everyone who has switched.
+   */
+  #adoptValidators(): void {
+    const next = this.#configuredValidators.all()
+    const current = this.#validators.all()
+    if (next.length === current.length && next.every((key, i) => equal(key, current[i]))) return
+    this.#validators = new ValidatorSet(next)
+    this.#prepared = null
+    this.#viewChanges.clear()
+    this.#pendingPrepares.clear()
+    this.#pendingCommits.clear()
+    this.#pendingPrePrepares.clear()
   }
 
   // ── Prepare/Commit collection ───────────────────────────────────────
@@ -1021,6 +1164,8 @@ export class PBFTConsensus {
       block: copyBlock(this.#pendingBlock),
       prepares: [...this.#prepares.get(this.#roundKey(sequence, digest))!.values()],
     })
+
+    if (!(await this.#remember())) return
 
     // Sign the digest and send COMMIT
     const signature = await this.#signVote('commit', view, sequence, digest)
@@ -1151,6 +1296,8 @@ export class PBFTConsensus {
     // `#prepared` stays: peers may not have finalized this block yet, and the
     // next leader has to hear about it from someone (raijin#68).
 
+    this.#adoptValidators()
+
     // A PRE-PREPARE for the round right after this one may have arrived
     // while we were still finishing this round and been buffered rather
     // than accepted (see `#handlePrePrepare` and `#pendingPrePrepares`'s
@@ -1186,14 +1333,17 @@ export class PBFTConsensus {
     // is final as far as that view is concerned.
     this.#viewChangeTarget = newView
 
-    // Peers reject a VIEW-CHANGE whose certificate they cannot verify, and
-    // once the validator set changes nobody can verify ours: its PREPAREs were
-    // signed under the old set, and are no evidence to the new one.
-    let prepared = this.#prepared
-    if (prepared && !equal((await this.#preparedEpoch)!, await this.#validators.epoch())) prepared = null
+    const validators = this.#validators
+    if (!(await this.#remember())) {
+      if (this.#running && this.#view < newView) this.#armViewChangeRetry(newView)
+      return
+    }
 
-    const signature = await this.#signVote('view-change', newView, sequence, await preparedDigest(prepared))
+    const prepared = this.#prepared
+    const digest = await preparedDigest(prepared)
+    const signature = await this.#signVote('view-change', newView, sequence, digest)
     if (!this.#running || this.#view >= newView) return
+    if (this.#validators !== validators) return // a block became final meanwhile
     const msg: ViewChangeMessage = {
       type: 'view-change',
       newView,
@@ -1480,10 +1630,9 @@ export class PBFTConsensus {
     signature: Uint8Array,
     signer: Uint8Array,
   ): Promise<boolean> {
-    return this.#verify.verify(
-      signer,
-      signature,
-      await this.#voteBytes(phase, view, sequence, digest),
-    )
+    const validators = this.#validators
+    const bytes = await this.#voteBytes(phase, view, sequence, digest)
+    const valid = await this.#verify.verify(signer, signature, bytes)
+    return valid && this.#validators === validators // not if the set changed meanwhile
   }
 }

@@ -174,6 +174,18 @@ export interface NewViewMessage {
   viewChanges: ViewChangeMessage[]
 }
 
+// ── Vote memory ───────────────────────────────────────────────────────
+
+/**
+ * Where a validator keeps what it has voted for: one opaque record, overwritten
+ * before every vote it sends. `save` must not resolve until the record would
+ * survive a crash. If it rejects, the vote is not sent.
+ */
+export interface VoteStore {
+  load(): Promise<Uint8Array | null>
+  save(record: Uint8Array): Promise<void>
+}
+
 // ── Sync / catch-up ────────────────────────────────────────────────────
 
 /**

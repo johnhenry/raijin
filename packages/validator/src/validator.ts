@@ -101,17 +101,23 @@ export interface ValidatorNodeConfig {
   /** Maximum mempool size. Default: 4096. */
   maxMempoolSize?: number
   /**
-   * Durable chain-tip record so a restarted validator resumes from its last
-   * committed block instead of genesis (pair it with a durable `store` such
-   * as `PersistentStateStore`). See `CheckpointStore`.
+   * Durable record of the chain tip and of this validator's votes, so a
+   * restarted validator resumes from its last committed block instead of
+   * genesis, and does not contradict what it voted for (pair it with a durable
+   * `store` such as `PersistentStateStore`). See `CheckpointStore`.
+   *
+   * Without it a restarted validator has forgotten its votes and counts as
+   * faulty: more than `f` such restarts can fork the chain (raijin#69).
    */
   checkpoint?: CheckpointStore
 }
 
 /**
  * Where a validator persists its consensus-side resume point: the last
- * finalized block (plus the view it was finalized in). One opaque record,
- * overwritten on every finalized block.
+ * finalized block, and what it has voted for since. One opaque record,
+ * overwritten on every finalized block and before every vote. `save` must not
+ * resolve until the record would survive a crash. If it rejects, the vote is
+ * not sent (see `ValidatorNode.checkpointError`).
  *
  * Use a storage location SEPARATE from the state store's (a different
  * IndexedDB database, file, ...) -- sharing a key space with state would put
@@ -229,6 +235,10 @@ export class ValidatorNode {
 
   /** Last failed `checkpoint.save` (surfaced via `checkpointError`). */
   #checkpointError: unknown = null
+  /** The consensus engine's vote record, stored inside the checkpoint. */
+  #votes: Uint8Array | null = null
+  /** The last checkpoint write; they go one at a time, in order. */
+  #savingCheckpoint: Promise<unknown> = Promise.resolve()
 
   // Genesis
   #genesis: GenesisConfig | null = null
@@ -370,6 +380,13 @@ export class ValidatorNode {
       viewTimeout,
       sign: identity.sign,
       verify: identity.verify,
+      voteStore: this.#config.checkpoint && {
+        load: async () => this.#votes,
+        save: (votes) => {
+          this.#votes = votes
+          return this.#saveCheckpoint()
+        },
+      },
     })
 
     // Create block producer
@@ -426,21 +443,38 @@ export class ValidatorNode {
     if (!cp) return
     const bytes = await cp.load()
     if (bytes) {
-      const rec = decodeMessage<{ latestBlock: Block }>(bytes)
+      // `votes` is missing from records written before raijin#69 was fixed.
+      const rec = decodeMessage<{ latestBlock: Block | null; votes?: Uint8Array | null }>(bytes)
+      this.#votes = rec.votes ?? null
       const block = rec.latestBlock
       const storeRoot = await this.#store.root()
-      if (!equal(storeRoot, block.header.stateRoot)) {
+      if (block && !equal(storeRoot, block.header.stateRoot)) {
         throw new Error(
           `ValidatorNode: checkpoint (block ${block.header.number}) does not match the state store `
           + `(root ${toHex(storeRoot)}, checkpoint expects ${toHex(block.header.stateRoot)}); `
           + 'the store and checkpoint diverged (crash between writes, or mismatched storage) -- resync from a peer',
         )
       }
-      this.#latestBlock = block
-      await this.#need(this.#blockProducer).advance(block)
-      await this.#need(this.#consensus).seedFinalized(block)
+      if (block) {
+        this.#latestBlock = block
+        await this.#need(this.#blockProducer).advance(block)
+        await this.#need(this.#consensus).seedFinalized(block)
+      }
     }
+    await this.#need(this.#consensus).restore()
     this.#genesisApplied = true
+  }
+
+  /** Write the chain tip and the votes as one record. Rejects if that fails. */
+  #saveCheckpoint(): Promise<void> {
+    const record = encodeMessage({
+      latestBlock: this.#latestBlock,
+      view: this.#consensus?.currentView ?? 0n,
+      votes: this.#votes,
+    })
+    const saved = this.#savingCheckpoint.then(() => this.#config.checkpoint!.save(record))
+    this.#savingCheckpoint = saved.catch((e) => { this.#checkpointError = e })
+    return saved
   }
 
   /** Genesis block (block 0), once genesis is configured and applied; else null. */
@@ -646,7 +680,8 @@ export class ValidatorNode {
     return this.#latestBlock
   }
 
-  /** The most recent `checkpoint.save` failure, if any (finalization continues regardless). */
+  /** The most recent `checkpoint.save` failure, if any. Finalization continues
+   *  regardless, but this node sends no vote it could not save first. */
   get checkpointError(): unknown {
     return this.#checkpointError
   }
@@ -806,13 +841,7 @@ export class ValidatorNode {
 
     // Persist the resume point before anything else observes the block.
     if (this.#config.checkpoint) {
-      try {
-        await this.#config.checkpoint.save(
-          encodeMessage({ latestBlock: block, view: this.#consensus ? this.#consensus.exportSyncState().view : 0n }),
-        )
-      } catch (e) {
-        this.#checkpointError = e
-      }
+      await this.#saveCheckpoint().catch(() => {}) // see `checkpointError`
     }
 
     // Remove included transactions from the mempool

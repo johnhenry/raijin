@@ -120,7 +120,7 @@ Multi-node scenarios — leader crashes, partitions, membership churn — are ex
 
 ## Persistence and restarts
 
-`checkpoint?: CheckpointStore` (`{ load(): Promise<Uint8Array | null>; save(record): Promise<void> }`) makes a restarted validator resume from its last committed block instead of genesis. Pair it with a durable `store` (`PersistentStateStore` from `@johnhenry/raijin-core`):
+`checkpoint?: CheckpointStore` (`{ load(): Promise<Uint8Array | null>; save(record): Promise<void> }`) makes a restarted validator resume from its last committed block instead of genesis, and remember what it voted for. **Any validator that may restart needs one**: without it a restarted validator counts as faulty, and more than `f` of them can fork the chain ([#69](https://github.com/johnhenry/raijin/issues/69)). Pair it with a durable `store` (`PersistentStateStore` from `@johnhenry/raijin-core`):
 
 ```ts
 const store = await PersistentStateStore.open(new IndexedDbKVBackend({ name: 'chain-state' }))
@@ -128,10 +128,10 @@ const checkpoint = kvCheckpointStore(new IndexedDbKVBackend({ name: 'chain-check
 const node = await ValidatorNode.create({ ..., store, checkpoint })
 ```
 
-- On every finalized block the node saves `{ latestBlock, view }` (wire-codec encoded). On start (during `ready()`) it loads it, checks the block's `stateRoot` equals the store's root, and resumes block numbering, parent-hash linkage and consensus's chain tip from it.
+- On every finalized block, and before every vote, the node saves `{ latestBlock, view, votes }` (wire-codec encoded): usually three writes per block. `save` must not resolve until the record would survive a crash. Records without `votes`, from 0.3.0 and earlier, still load. On start (during `ready()`) it loads it, checks the block's `stateRoot` equals the store's root, and resumes block numbering, parent-hash linkage and consensus's chain tip from it.
 - Use a **separate** storage location from the state store; a shared key space would put the record inside the state root.
-- Ordering: transactions reach the state store before the checkpoint is written, so after a crash the store can be one block ahead of the checkpoint. A mismatch makes `ready()` reject with a clear error rather than guess; recover with `syncFrom`/`importSyncState` from a peer. A failed `save` does not halt finalization; see `node.checkpointError`.
-- The consensus *view* is recorded but not re-adopted (a view needs its signed justification); a restarted node rejoins the current view through the normal protocol or `importSyncState`.
+- Ordering: transactions reach the state store before the checkpoint is written, so after a crash the store can be one block ahead of the checkpoint. A mismatch makes `ready()` reject with a clear error rather than guess; recover with `syncFrom`/`importSyncState` from a peer. That means giving up the checkpoint, and the votes in it, so treat such a validator as faulty until the block it was voting on is final. A failed `save` does not halt finalization, but a vote that could not be saved is not sent; see `node.checkpointError`.
+- A restarted node resumes in the view it last voted in, and catches up with later ones through the normal protocol or `importSyncState`. If it had voted for a block that is still undecided, it proposes and votes for nothing else until the next view, which can cost one `viewTimeout`.
 - `importSyncState` awaits `store.flush()` when the store has one, so synced state is durable before the node continues.
 
 ## Provenance

@@ -93,10 +93,11 @@ if (consensus.isLeader) await consensus.propose(block)
 
 ### `PBFTConsensus`
 
-`new PBFTConsensus(config: PBFTConfig)` — config fields: `identity`, `chainId` (**required**, `bigint`), `validators`, `transport`, `timer`, `stateMachine`, `sign`, `verify` (**required**, `SignatureVerifier`), optional `blockTime` (ms, default 2000), optional `viewTimeout` (ms, default 10000).
+`new PBFTConsensus(config: PBFTConfig)` — config fields: `identity`, `chainId` (**required**, `bigint`), `validators`, `transport`, `timer`, `stateMachine`, `sign`, `verify` (**required**, `SignatureVerifier`), optional `blockTime` (ms, default 2000), optional `viewTimeout` (ms, default 10000), optional `voteStore` (see [Restarts](#restarts)).
 
 | Member | Purpose |
 | --- | --- |
+| `restore(): Promise<void>` | Loads the `voteStore`. Required once before `start()` if there is one; after `seedFinalized()` if the node resumes from a block. |
 | `start()` / `stop()` | Arm/clear timers and begin/stop processing messages. Messages received while stopped are dropped. |
 | `propose(block): Promise<void>` | Leader-only. Broadcasts PRE-PREPARE (+ its own PREPARE) and increments the sequence. |
 | `onBlockFinalized(handler)` | `(block, receipts) => void` after quorum commit + state application. |
@@ -115,14 +116,28 @@ A block that may have been finalized survives the view change ([#68](https://git
 - **The new leader re-proposes automatically.** Among the certificates in its quorum for the next height it takes the one from the highest view, and proposes that block itself; there is no need to call `propose()` for it.
 - **Followers verify that it did.** The rule is per block *height*, not per sequence. A follower checks the proposal against the quorum it entered the view on, or else against the quorum the leader attaches to its first proposal of the view (`viewChanges`), and refuses any other block.
 
-Certificates are held in memory only. A validator that restarts has forgotten what it prepared, so restarts count toward the `f` faults tolerated.
+### Restarts
+
+A validator that restarts must not contradict what it voted for before ([#69](https://github.com/johnhenry/raijin/issues/69)). Give it a `voteStore` (`{ load(): Promise<Uint8Array | null>; save(record): Promise<void> }`). The engine saves one record before every proposal, PREPARE, COMMIT and `view-change`: its view, the block it voted for, its latest certificate, and the validator set in use. After a restart it votes for no other block at that height in that view.
+
+- `save` must not resolve until the record would survive a crash. If it rejects, the vote is not sent.
+- `ValidatorNode` does all this for you when it has a `checkpoint`.
+- **Without a `voteStore`, or if its record is lost, a restarted validator counts toward the `f` faults tolerated.** With four validators, two such restarts at the same height can fork the chain, even one after the other.
+
+### Changing the validator set
+
+`add` and `remove` may be called at any time, but the engine uses the new set only once its next block is final (or `seedFinalized` gives it one). Until then votes and certificates belong to the old set, and a change would hide a block that is already final somewhere.
+
+- **Every node must make the same change at the same height**, for example in an `onBlockFinalized` handler for the block that decides it.
+- A removed validator should keep running until the others have finalized that block, since its vote still counts for it.
+- The engine works on a copy made with `all()`, so overriding methods in a `ValidatorSet` subclass has no effect on it.
 
 ### `ValidatorSet`
 
 `new ValidatorSet(validators?: Uint8Array[])` — ordered set of 32-byte public keys.
 
 - `add(pubkey)` / `remove(pubkey)` / `has(pubkey)` — membership; `add` returns `false` on duplicates.
-- `epoch(): Promise<Uint8Array>` — a 32-byte digest of this exact set, in this exact order. Every vote signature covers it, which is what stops votes crossing a membership change. It is a digest rather than a counter on purpose: two nodes that applied *different* changes would still agree on "epoch 2" and go on counting each other's votes, whereas disagreeing about who is in the set makes them disagree about the epoch. Order is included because `leaderForView` picks by index, so the same members in a different order are genuinely a different set. Memoized, and invalidated by `add`/`remove`. A `ValidatorSet` replacement or wrapper must provide it.
+- `epoch(): Promise<Uint8Array>` — a 32-byte digest of this exact set, in this exact order. Every vote signature covers it, which is what stops votes crossing a membership change. It is a digest rather than a counter on purpose: two nodes that applied *different* changes would still agree on "epoch 2" and go on counting each other's votes, whereas disagreeing about who is in the set makes them disagree about the epoch. Order is included because `leaderForView` picks by index, so the same members in a different order are genuinely a different set. Memoized, and invalidated by `add`/`remove`.
 - `leaderForView(view)` — deterministic round-robin: `validators[view % n]`. Throws on an empty set.
 - `quorumSize()` / `maxFaults` — the math above (`n - f` and `floor((n - 1) / 3)`).
 - `size` / `all()` / `at(index)` — inspection.
