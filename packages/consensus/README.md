@@ -51,6 +51,7 @@ Earlier versions of this package collected vote signatures without checking them
 - **The signature is bound to its scope.** A vote is signed over `voteDigest({ phase, chainId, epoch, view, sequence, digest })`, so one signature authorizes exactly one phase, of one round, at one sequence, on one chain, under one validator set. A PREPARE is not a COMMIT. A vote from view 4 is not a vote in view 5. A testnet vote is not a mainnet vote. A vote cast before a membership change is not a vote after it — `epoch` is a digest of the exact set and order, so a removed validator's still-valid signatures stop counting toward the quorum of the set that removed it.
 - **`chainId` and `epoch` come from this node, never from the message.** A peer cannot tell you which chain or which set its vote should count under; it can only produce a signature that matches your scope or does not.
 - **A sender counts once.** VIEW-CHANGE messages are deduplicated by sender, and PREPARE/COMMIT are collected into per-digest sets keyed by validator, so re-broadcasting cannot manufacture a quorum from one node.
+- **A block's transactions match its header.** Votes cover the header only, so a proposal or certificate whose `txRoot` is not the Merkle root of its transactions is refused, and `propose()` throws for one.
 - **Views only move forward.** A recorded VIEW-CHANGE quorum stays valid forever, so replaying one would otherwise rewind the view and clear every in-flight round indefinitely. `newView <= currentView` is dropped, for both VIEW-CHANGE and NEW-VIEW.
 
 **Still yours:**
@@ -107,7 +108,14 @@ if (consensus.isLeader) await consensus.propose(block)
 
 View changes: if the view timer expires without progress, the node broadcasts `view-change` for `view + 1`; once `quorumSize()` validly-signed view-change messages from *distinct* senders accumulate, everyone rotates, clears in-flight rounds, and the new leader takes over. A view change only ever moves forward — a message for a view at or below the current one is dropped, so a replayed quorum cannot rewind the node.
 
-Carry-over is partial: a new leader is prevented from proposing a *conflicting* block at a sequence that already reached a PREPARE quorum, but the original block is not automatically re-proposed. Full prepared-certificate carry-over is tracked as follow-up work.
+A block that may have been finalized survives the view change ([#68](https://github.com/johnhenry/raijin/issues/68)):
+
+- **Leaving a view is final.** Once a node broadcasts `view-change` it accepts no PRE-PREPARE, PREPARE or COMMIT for the view it is leaving, and `propose()` throws. If it timed out alone, it stays silent until a quorum joins it in a later view or it is brought up to date with `importSyncState`.
+- **`view-change` carries a prepared certificate** (`prepared: PreparedCertificate | null`): the last block the sender saw reach a PREPARE quorum, with those signed PREPAREs as proof. A `view-change` whose certificate does not check out is dropped whole.
+- **The new leader re-proposes automatically.** Among the certificates in its quorum for the next height it takes the one from the highest view, and proposes that block itself; there is no need to call `propose()` for it.
+- **Followers verify that it did.** The rule is per block *height*, not per sequence. A follower checks the proposal against the quorum it entered the view on, or else against the quorum the leader attaches to its first proposal of the view (`viewChanges`), and refuses any other block.
+
+Certificates are held in memory only. A validator that restarts has forgotten what it prepared, so restarts count toward the `f` faults tolerated.
 
 ### `ValidatorSet`
 
@@ -133,9 +141,9 @@ Every node must construct its `ValidatorSet` with the **same keys in the same or
 - **Anything that crosses a process boundary** (WebSocket, WebRTC data channel, wsh stream) should implement the byte-level `BytesTransport` — `broadcast(bytes)`, `send(to, bytes)`, `onMessage((from, bytes) => ...)` — and be wrapped: `new ValidatorNode({ transport: codecTransport(myBytesTransport), ... })`. `codecTransport` encodes on send and decodes on receive with the canonical codec from `@johnhenry/raijin-core` (byte-level spec in its README). Payloads that fail to decode or are not consensus messages are dropped (report them via `codecTransport(inner, { onError })`); they never throw into your socket.
 - Either way `from` must be the **authenticated** peer key the transport established (e.g. from the handshake), never something read out of the payload. Consensus verifies every vote's signature against it. Delivery should be reliable and ordered per peer.
 
-`encodeConsensusMessage(msg): Uint8Array` / `decodeConsensusMessage(bytes): ConsensusMessage` are the same codec with a shape check (types, `bigint` views/sequences, `Uint8Array` digests/keys/signatures, well-formed `new-view`). They cover every member of `ConsensusMessage`, including `tx-gossip` and `genesis-request`/`genesis-response`. The test harness network is bytes-only and runs four validators through it.
+`encodeConsensusMessage(msg): Uint8Array` / `decodeConsensusMessage(bytes): ConsensusMessage` are the same codec with a shape check (types, `bigint` views/sequences, `Uint8Array` digests/keys/signatures, well-formed `view-change` certificates, including those nested in `new-view` and `pre-prepare`). They cover every member of `ConsensusMessage`, including `tx-gossip` and `genesis-request`/`genesis-response`. The test harness network is bytes-only and runs four validators through it.
 
-### `voteDigest(vote: Vote)` / `NO_BLOCK_DIGEST`
+### `voteDigest(vote: Vote)` / `preparedDigest(prepared)` / `NO_BLOCK_DIGEST`
 
 The bytes a validator signs for one vote, exported so a transport, relay or test can construct and check a vote without re-deriving the layout — there is one definition and this is it.
 
@@ -143,7 +151,7 @@ The bytes a validator signs for one vote, exported so a transport, relay or test
 voteDigest({ phase, chainId, epoch, view, sequence, digest }): Promise<Uint8Array>
 ```
 
-`H(tag ‖ 0x00 ‖ chainId ‖ epoch ‖ view ‖ sequence ‖ digest)`, integers LEB128, `epoch` and `digest` length-prefixed, so every field is self-delimiting and no two distinct votes share an input. `phase` is a `VotePhase` (`'pre-prepare' | 'prepare' | 'commit' | 'view-change'`) selecting the domain tag. Use `NO_BLOCK_DIGEST` (32 zero bytes) as the `digest` for VIEW-CHANGE, which commits to no block.
+`H(tag ‖ 0x00 ‖ chainId ‖ epoch ‖ view ‖ sequence ‖ digest)`, integers LEB128, `epoch` and `digest` length-prefixed, so every field is self-delimiting and no two distinct votes share an input. `phase` is a `VotePhase` (`'pre-prepare' | 'prepare' | 'commit' | 'view-change'`) selecting the domain tag. For VIEW-CHANGE the `digest` is `await preparedDigest(prepared)`, which binds the certificate the message carries (its view, sequence and block), so it cannot be stripped or swapped. With no certificate that is `NO_BLOCK_DIGEST` (32 zero bytes).
 
 It takes one object rather than positional arguments deliberately: four of the six fields are bigints or byte strings of the same shape, and a transposed pair would silently sign a valid-looking signature over the wrong scope.
 

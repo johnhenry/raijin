@@ -21,6 +21,7 @@ import { describe, it, expect } from 'vitest'
 import type { Block } from '@johnhenry/raijin-core'
 import { TestOrchestrator } from '../src/orchestrator.js'
 import { NoForkChecker } from '../src/checkers/no-fork.js'
+import { EMPTY_TX_ROOT } from '../../consensus/test/helpers.js'
 
 /** A minimal, correctly-shaped-but-stale block a lagging leader hands out. */
 function staleBlock(number: bigint, proposer: Uint8Array): Block {
@@ -29,7 +30,7 @@ function staleBlock(number: bigint, proposer: Uint8Array): Block {
       number,
       parentHash: new Uint8Array(32),
       stateRoot: new Uint8Array(32),
-      txRoot: new Uint8Array(32),
+      txRoot: EMPTY_TX_ROOT,
       receiptRoot: new Uint8Array(32),
       timestamp: Date.now(),
       proposer,

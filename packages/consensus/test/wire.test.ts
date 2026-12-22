@@ -6,6 +6,8 @@ import {
   codecTransport,
   type BytesTransport,
   type ConsensusMessage,
+  type PrepareMessage,
+  type PreparedCertificate,
   type ViewChangeMessage,
 } from '../src/index.js'
 
@@ -45,7 +47,13 @@ const block = (r: R): Block => ({
   transactions: Array.from({ length: r.int(6) }, () => tx(r)),
   signatures: Array.from({ length: r.int(5) }, () => r.bytes(64)),
 })
-const vc = (r: R): ViewChangeMessage => ({ type: 'view-change', newView: r.big(), sequence: r.big(), from: r.bytes(32), signature: r.bytes(64) })
+const prepare = (r: R): PrepareMessage => ({ type: 'prepare', view: r.big(), sequence: r.big(), digest: r.bytes(32), from: r.bytes(32), signature: r.bytes(64) })
+const prepared = (r: R): PreparedCertificate | null => r.int(3) === 0 ? null : {
+  view: r.big(), sequence: r.big(), digest: r.bytes(32), block: block(r),
+  prepares: Array.from({ length: r.int(5) }, () => prepare(r)),
+}
+const vc = (r: R): ViewChangeMessage => ({ type: 'view-change', newView: r.big(), sequence: r.big(), prepared: prepared(r), from: r.bytes(32), signature: r.bytes(64) })
+const vcs = (r: R) => Array.from({ length: r.int(6) }, () => vc(r))
 const genesis = (r: R): GenesisConfig => ({
   chainId: r.big(),
   validators: Array.from({ length: 1 + r.int(7) }, () => r.bytes(32)),
@@ -54,11 +62,11 @@ const genesis = (r: R): GenesisConfig => ({
 })
 
 const generators: Record<ConsensusMessage['type'], (r: R) => ConsensusMessage> = {
-  'pre-prepare': (r) => ({ type: 'pre-prepare', view: r.big(), sequence: r.big(), block: block(r), digest: r.bytes(32), from: r.bytes(32), signature: r.bytes(64) }),
-  prepare: (r) => ({ type: 'prepare', view: r.big(), sequence: r.big(), digest: r.bytes(32), from: r.bytes(32), signature: r.bytes(64) }),
+  'pre-prepare': (r) => ({ type: 'pre-prepare', view: r.big(), sequence: r.big(), block: block(r), digest: r.bytes(32), from: r.bytes(32), signature: r.bytes(64), viewChanges: vcs(r) }),
+  prepare,
   commit: (r) => ({ type: 'commit', view: r.big(), sequence: r.big(), digest: r.bytes(32), from: r.bytes(32), signature: r.bytes(64) }),
   'view-change': vc,
-  'new-view': (r) => ({ type: 'new-view', view: r.big(), viewChanges: Array.from({ length: r.int(6) }, () => vc(r)) }),
+  'new-view': (r) => ({ type: 'new-view', view: r.big(), viewChanges: vcs(r) }),
   'tx-gossip': (r) => ({ type: 'tx-gossip', tx: tx(r), hops: 1 + r.int(3) }),
   'genesis-request': () => ({ type: 'genesis-request' }),
   'genesis-response': (r) => ({ type: 'genesis-response', genesis: genesis(r) }),
@@ -94,7 +102,7 @@ describe('consensus wire codec (property tests over every message type)', () => 
     const b = block(r)
     b.transactions = [{ ...tx(r), data: new Uint8Array(0), to: null, value: 0n, nonce: 0n }]
     b.signatures = []
-    const msg: ConsensusMessage = { type: 'pre-prepare', view: 0n, sequence: 0n, block: b, digest: r.bytes(32), from: r.bytes(32), signature: r.bytes(64) }
+    const msg: ConsensusMessage = { type: 'pre-prepare', view: 0n, sequence: 0n, block: b, digest: r.bytes(32), from: r.bytes(32), signature: r.bytes(64), viewChanges: [] }
     expect(decodeConsensusMessage(encodeConsensusMessage(msg))).toStrictEqual(msg)
   })
 
@@ -108,6 +116,33 @@ describe('consensus wire codec (property tests over every message type)', () => 
       { type: 'tx-gossip', tx: {}, hops: 1n },
     ]
     for (const b of bad) expect(() => decodeConsensusMessage(encodeMessage(b))).toThrow(TypeError)
+  })
+
+  it('rejects a VIEW-CHANGE with a missing or malformed certificate, wherever it is nested', () => {
+    const r = prng(11)
+    const vote = prepare(r)
+    const cert = { view: 1n, sequence: 1n, digest: r.bytes(32), block: block(r), prepares: [vote] }
+    const base = { type: 'view-change', newView: 2n, sequence: 1n, from: r.bytes(32), signature: r.bytes(64) }
+    const proposal = { ...generators['pre-prepare'](r) }
+    const wrap: Array<(m: unknown) => unknown> = [
+      (m) => m,
+      (m) => ({ type: 'new-view', view: 2n, viewChanges: [m] }),
+      (m) => ({ ...proposal, viewChanges: [m] }),
+    ]
+    const bad: unknown[] = [
+      undefined, // what a node from before raijin#68 sends
+      5n, [],
+      { ...cert, view: 1 }, { ...cert, sequence: null }, { ...cert, digest: 'x' }, { ...cert, block: null },
+      { ...cert, block: { header: {} } }, { ...cert, prepares: null }, { ...cert, prepares: [null] },
+      { ...cert, prepares: [{ ...vote, type: 'commit' }] }, { ...cert, prepares: [{ ...vote, digest: null }] },
+      { ...cert, prepares: [{ ...vote, signature: null }] },
+    ]
+    for (const w of wrap) {
+      for (const p of bad) expect(() => decodeConsensusMessage(encodeMessage(w({ ...base, prepared: p })))).toThrow(TypeError)
+      for (const p of [null, cert]) expect(() => decodeConsensusMessage(encodeMessage(w({ ...base, prepared: p })))).not.toThrow()
+    }
+    const { viewChanges: _, ...without } = proposal as Record<string, unknown>
+    expect(() => decodeConsensusMessage(encodeMessage(without))).toThrow(/viewChanges/)
   })
 
   it('rejects corrupted bytes', () => {

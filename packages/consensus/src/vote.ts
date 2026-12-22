@@ -28,6 +28,7 @@
  */
 
 import { hash, encodeBigInt, encodeBytes } from '@johnhenry/raijin-core'
+import type { PreparedCertificate } from './types.js'
 
 /** Which vote a signature authorizes. Part of the signed bytes. */
 export type VotePhase = 'pre-prepare' | 'prepare' | 'commit' | 'view-change'
@@ -39,17 +40,21 @@ export type VotePhase = 'pre-prepare' | 'prepare' | 'commit' | 'view-change'
  * the integers to LEB128. The version is in the tag precisely so that a v1
  * signature cannot be replayed against a v2 payload by an implementation that
  * happens to reconstruct the rest of the fields.
+ *
+ * VIEW-CHANGE is at `v3`: its digest slot now names the sender's prepared
+ * certificate. Under `v2` that slot was always `NO_BLOCK_DIGEST`, so an old
+ * signature must not be readable as "I have prepared nothing".
  */
 const DOMAIN_TAGS: Record<VotePhase, string> = {
   'pre-prepare': 'raijin/pbft/v2/pre-prepare',
   'prepare': 'raijin/pbft/v2/prepare',
   'commit': 'raijin/pbft/v2/commit',
-  'view-change': 'raijin/pbft/v2/view-change',
+  'view-change': 'raijin/pbft/v3/view-change',
 }
 
 const encoder = new TextEncoder()
 
-/** A digest slot for votes that commit to no block (VIEW-CHANGE). */
+/** The digest slot of a VIEW-CHANGE whose sender has prepared no block. */
 export const NO_BLOCK_DIGEST = new Uint8Array(32)
 
 /** Everything one vote is scoped to. All of it is signed. */
@@ -71,7 +76,7 @@ export interface Vote {
   view: bigint
   /** The sequence number this vote belongs to. */
   sequence: bigint
-  /** The block digest being voted on, or `NO_BLOCK_DIGEST` for VIEW-CHANGE. */
+  /** The block digest being voted on; for VIEW-CHANGE, `preparedDigest(...)`. */
   digest: Uint8Array
 }
 
@@ -121,6 +126,28 @@ export async function voteDigest(vote: Vote): Promise<Uint8Array> {
   ])
 
   return hash(payload)
+}
+
+const PREPARED_TAG = 'raijin/pbft/v3/prepared'
+
+/**
+ * What a VIEW-CHANGE signs for the certificate it carries:
+ * `H(tag ‖ 0x00 ‖ view ‖ sequence ‖ digest)`, or `NO_BLOCK_DIGEST` for none.
+ *
+ * The certificate's PREPAREs are left out: they are signed by their own
+ * senders, and which `n - f` of them were included changes nothing.
+ */
+export async function preparedDigest(
+  prepared: Pick<PreparedCertificate, 'view' | 'sequence' | 'digest'> | null,
+): Promise<Uint8Array> {
+  if (!prepared) return NO_BLOCK_DIGEST
+  return hash(concat([
+    encoder.encode(PREPARED_TAG),
+    new Uint8Array([0x00]),
+    encodeBigInt(requireIndex(prepared.view, 'prepared.view')),
+    encodeBigInt(requireIndex(prepared.sequence, 'prepared.sequence')),
+    encodeBytes(prepared.digest),
+  ]))
 }
 
 /**

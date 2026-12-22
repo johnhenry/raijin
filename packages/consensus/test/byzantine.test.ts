@@ -17,8 +17,9 @@
 
 import { describe, it, expect, beforeEach } from 'vitest'
 
-import { StateMachine, InMemoryStateStore, toHex, type Block } from '@johnhenry/raijin-core'
+import { StateMachine, InMemoryStateStore, toHex, TransactionType, type Block } from '@johnhenry/raijin-core'
 import { PBFTConsensus, ValidatorSet, PBFTPhase } from '../src/index.js'
+import type { PreparedCertificate } from '../src/types.js'
 import {
   DeterministicNetwork,
   MockTimer,
@@ -26,28 +27,31 @@ import {
   mockVerifier,
   mockSign,
   makeTestKey,
+  makeCertificate,
+  EMPTY_TX_ROOT,
 } from './helpers.js'
+
+const BASE_TIME = 1_700_000_000_000
 
 /**
  * A minimal valid block, made distinguishable by `tag`.
  *
- * `tag` lands in `txRoot`, which (a) is part of the header and so changes the
- * consensus digest, and (b) is never rewritten by execution — unlike
+ * `tag` lands in `timestamp`, which (a) is part of the header and so changes
+ * the consensus digest, and (b) is never rewritten by execution — unlike
  * `stateRoot`/`receiptRoot`, which `#onCommitted` overwrites after applying
- * the block. So `txRoot` is what a test can use to ask "*which* block did
- * this peer finalize?" after the fact.
+ * the block. So `timestamp` is what a test can use to ask "*which* block did
+ * this peer finalize?" after the fact. (Not `txRoot`: that has to match the
+ * block's transactions or nobody accepts it.)
  */
 function makeBlock(number: bigint, proposer: Uint8Array, tag: number): Block {
-  const txRoot = new Uint8Array(32)
-  txRoot.fill(tag)
   return {
     header: {
       number,
       parentHash: new Uint8Array(32),
       stateRoot: new Uint8Array(32),
-      txRoot,
+      txRoot: EMPTY_TX_ROOT,
       receiptRoot: new Uint8Array(32),
-      timestamp: 1_700_000_000_000,
+      timestamp: BASE_TIME + tag,
       proposer,
     },
     transactions: [],
@@ -69,7 +73,7 @@ function byzOpts(validators: ValidatorSet) {
 
 /** Which block a finalized header came from — see `makeBlock`. */
 function blockTag(block: Block): number {
-  return block.header.txRoot[0]
+  return block.header.timestamp - BASE_TIME
 }
 
 describe('Byzantine validators', () => {
@@ -244,21 +248,14 @@ describe('Byzantine validators', () => {
 
   describe('a conflicting re-proposal after a view change', () => {
     /**
-     * The scenario an incomplete prepared-certificate carry-over leaves open,
-     * and the one `PBFTConsensus#preparedCert` exists to close.
-     *
      * A block reaches a PREPARE quorum in view 0 among the replicas that can
-     * still hear each other, but never reaches a COMMIT quorum. The replica
-     * on the far side of the split never learns it happened. That replica is
-     * the leader of view 1, and it proposes a DIFFERENT block at the same
-     * sequence — not maliciously, just ignorantly, which is why this cannot
-     * be dismissed as "don't run a Byzantine leader".
-     *
-     * A replica that already prepared X at sequence 1 must refuse Y at
-     * sequence 1, whatever view Y arrives in. And it must still accept X
-     * again, or the guard is just an outage.
+     * still hear each other, but never reaches a COMMIT quorum. The replica on
+     * the far side of the split never learns it happened, and it leads view 1.
+     * Left to itself it would propose a DIFFERENT block at the same height --
+     * not maliciously, just ignorantly, which is why this cannot be dismissed
+     * as "don't run a Byzantine leader". The VIEW-CHANGEs tell it (raijin#68).
      */
-    it('cannot replace a block already prepared at a sequence, but still accepts that same block', async () => {
+    it('is not made by an honest leader that never saw the prepared block: it learns of it and re-proposes it', async () => {
       const byz = makeTestKey(1) // leader for view 0
       const k2 = makeTestKey(2) // leader for view 1
       const k3 = makeTestKey(3)
@@ -269,13 +266,8 @@ describe('Byzantine validators', () => {
       const p3 = honestPeer(k3, validators)
       const p4 = honestPeer(k4, validators)
 
-      // ── View 0: block X prepares on the {k3, k4} side only ──
-      //
       // The view-0 leader tells k3 and k4 about block X and says nothing to
-      // k2 — from k2's side that is indistinguishable from a partition. The
-      // leader sends its PREPARE but deliberately NO COMMIT, so X reaches a
-      // PREPARE quorum ({k3, k4, leader} = 3) and stops one vote short of a
-      // COMMIT quorum. That is the dangerous state: prepared, not committed.
+      // k2, and withholds its COMMIT: X is prepared, one vote short of final.
       const blockX = makeBlock(1n, byz, 0x11)
       const liar = new ByzantinePeer(byz, network.createTransport(byz), byzOpts(validators))
       await liar.equivocate({
@@ -288,51 +280,25 @@ describe('Byzantine validators', () => {
 
       expect(p3.consensus.phase).toBe(PBFTPhase.Prepared)
       expect(p4.consensus.phase).toBe(PBFTPhase.Prepared)
-      expect(p3.finalized).toHaveLength(0)
-      expect(p4.finalized).toHaveLength(0)
-      // k2 saw votes for a sequence it has never heard a proposal for, and
-      // correctly ignored them — it is about to lead view 1 knowing nothing.
       expect(p2.consensus.phase).toBe(PBFTPhase.Idle)
+      expect(p2.consensus.exportSyncState().prepared).toBeNull()
 
-      // ── View change to view 1 ──
       for (const p of [p2, p3, p4]) p.timer.advance(600)
       await settle()
 
-      for (const p of [p2, p3, p4]) expect(p.consensus.currentView).toBe(1n)
-      expect(p2.consensus.isLeader).toBe(true)
-
-      // ── View 1: the new leader proposes a conflicting block at sequence 1 ──
-      const blockY = makeBlock(1n, k2, 0x22)
-      await p2.consensus.propose(blockY)
-      await settle()
-
-      // k3 and k4 hold a prepared certificate for X at sequence 1 and must
-      // refuse Y. Nothing anywhere finalizes Y.
-      expect(p3.consensus.phase).toBe(PBFTPhase.Idle)
-      expect(p4.consensus.phase).toBe(PBFTPhase.Idle)
-      const allFinalized = [...p2.finalized, ...p3.finalized, ...p4.finalized]
-      expect(allFinalized.map(blockTag)).not.toContain(0x22)
-      expect(allFinalized).toHaveLength(0)
-
-      // ── And the guard is not simply "refuse everything" ──
-      // A new leader that HAD learned about X (what full prepared-certificate
-      // carry-over would give it) re-proposes X itself, and that is accepted.
-      const asNewLeader = new ByzantinePeer(k2, network.createTransport(k2), { ...byzOpts(validators), listen: false })
-      await asNewLeader.prePrepare([k3, k4], 1n, 1n, blockX)
-      await settle()
-
-      expect(p3.consensus.phase).toBe(PBFTPhase.PrePrepared)
-      expect(p4.consensus.phase).toBe(PBFTPhase.PrePrepared)
+      for (const p of [p2, p3, p4]) {
+        expect(p.consensus.currentView).toBe(1n)
+        expect(p.finalized.map(blockTag)).toEqual([0x11])
+      }
 
       for (const p of [p2, p3, p4]) p.consensus.stop()
     })
 
     /**
-     * The case the previous test had to fake: a new leader that HAD
-     * prepared the block itself. Full prepared-certificate carry-over means
-     * it does not need anyone to hand it the block — becoming leader is
-     * enough to make it re-propose what it already knows was prepared, and
-     * the cluster should actually finalize on it, not just fail to fork.
+     * The same, with a new leader that prepared the block itself. Becoming
+     * leader is enough to make it re-propose what it already knows was
+     * prepared, and the cluster should actually finalize on it, not just fail
+     * to fork.
      *
      * Block X prepares on {k2, k3} this time (k2 is the leader of the next
      * view), with the Byzantine leader withholding its own COMMIT so X
@@ -553,6 +519,241 @@ describe('Byzantine validators', () => {
       expect(p1.consensus.phase).toBe(PBFTPhase.Prepared)
 
       p1.consensus.stop()
+    })
+  })
+
+  describe('prepared certificates in VIEW-CHANGE (raijin#68)', () => {
+    const k1 = makeTestKey(1) // leader for view 0
+    const k2 = makeTestKey(2) // leader for view 1
+    const k3 = makeTestKey(3) // leader for view 2
+    const k4 = makeTestKey(4)
+    let validators: ValidatorSet
+
+    beforeEach(() => {
+      validators = new ValidatorSet([k1, k2, k3, k4])
+    })
+
+    /** A validator played by the test: it holds the key and says what we like. */
+    const puppet = (key: Uint8Array) =>
+      new ByzantinePeer(key, network.createTransport(key), { ...byzOpts(validators), listen: false })
+
+    const certify = (block: Block, view = 0n, sequence = 1n, signers = [k1, k3, k4]) =>
+      makeCertificate({ chainId: CHAIN_ID, validators, signers, view, sequence, block })
+
+    describe('a forged certificate', () => {
+      const forgeries: Record<string, (genuine: PreparedCertificate) => PreparedCertificate | Promise<PreparedCertificate>> = {
+        'too few PREPAREs': (c) => ({ ...c, prepares: c.prepares.slice(0, 2) }),
+        'one PREPARE repeated': (c) => ({ ...c, prepares: [c.prepares[0], c.prepares[0], c.prepares[0]] }),
+        'one validator signing in the names of others': (c) => ({
+          ...c,
+          prepares: c.prepares.map((p) => ({ ...p, signature: c.prepares[2].signature })),
+        }),
+        'a signer outside the validator set': async (c) => ({
+          ...c,
+          prepares: [...c.prepares.slice(0, 2), ...(await certify(c.block, 0n, 1n, [makeTestKey(9)])).prepares],
+        }),
+        'PREPAREs from another round': async (c) => ({ ...c, prepares: (await certify(c.block, 0n, 2n)).prepares }),
+        'PREPAREs for another block': async (c) => ({ ...c, prepares: (await certify(makeBlock(1n, k1, 0x99))).prepares }),
+        'a view that has not happened yet': (c) => certify(c.block, 1n),
+        'a header that is not the one prepared': (c) => ({ ...c, block: makeBlock(1n, k1, 0x99) }),
+        // The digest covers only the header, so this one hashes correctly.
+        'transactions that were not in the prepared block': (c) => ({
+          ...c,
+          block: {
+            ...c.block,
+            transactions: [{
+              from: k4, to: k4, value: 1n, nonce: 0n, chainId: CHAIN_ID,
+              data: new Uint8Array([TransactionType.Transfer]), signature: new Uint8Array(32),
+            }],
+          },
+        }),
+      }
+
+      for (const [name, forge] of Object.entries(forgeries)) {
+        it(`with ${name} voids the VIEW-CHANGE carrying it`, async () => {
+          const p2 = honestPeer(k2, validators)
+          const genuine = await certify(makeBlock(1n, k1, 0x11))
+
+          await puppet(k1).viewChange([k2], 1n, 1n)
+          await puppet(k3).viewChange([k2], 1n, 1n)
+          await puppet(k4).viewChange([k2], 1n, 1n, await forge(genuine))
+          await settle()
+          expect(p2.consensus.currentView, 'two valid VIEW-CHANGEs are no quorum').toBe(0n)
+
+          // The same message with the genuine certificate completes it.
+          await puppet(k4).viewChange([k2], 1n, 1n, genuine)
+          await settle()
+          expect(p2.consensus.currentView).toBe(1n)
+          expect(p2.consensus.exportSyncState().prePrepare?.digest).toEqual(genuine.digest)
+
+          p2.consensus.stop()
+        })
+      }
+
+      it('cannot be made by stripping the certificate from an honest VIEW-CHANGE', async () => {
+        const p4 = honestPeer(k4, validators)
+        const honest = await puppet(k3).viewChange([], 1n, 1n, await certify(makeBlock(1n, k1, 0x11)))
+        const viewChanges = [
+          await puppet(k1).viewChange([], 1n, 1n),
+          await puppet(k2).viewChange([], 1n, 1n),
+          { ...honest, prepared: null },
+        ]
+        puppet(k2).sendTo(k4, { type: 'new-view', view: 1n, viewChanges })
+        await settle()
+        expect(p4.consensus.currentView).toBe(0n)
+        p4.consensus.stop()
+      })
+    })
+
+    /** k3 and k4 enter view 1 on a quorum that names block X; k2 leads it. */
+    async function enterViewOneWith(certificate: PreparedCertificate) {
+      const p3 = honestPeer(k3, validators)
+      const p4 = honestPeer(k4, validators)
+      const viewChanges = [
+        await puppet(k1).viewChange([k3, k4], 1n, 1n, certificate),
+        await puppet(k2).viewChange([k3, k4], 1n, 1n),
+        await puppet(k3).viewChange([k4], 1n, 1n),
+      ]
+      puppet(k2).sendToAll([k3, k4], { type: 'new-view', view: 1n, viewChanges })
+      await settle()
+      for (const p of [p3, p4]) expect(p.consensus.currentView).toBe(1n)
+      return { p3, p4, viewChanges }
+    }
+
+    it('a leader that ignores a valid certificate is refused, however it excuses itself', async () => {
+      const blockX = makeBlock(1n, k1, 0x11)
+      const blockY = makeBlock(1n, k2, 0x22)
+      const { p3, p4, viewChanges } = await enterViewOneWith(await certify(blockX))
+      const leader = puppet(k2)
+
+      const excuses = {
+        'says nothing': [],
+        'shows the quorum that names X': viewChanges,
+        'strips X from it': viewChanges.map((vc) => ({ ...vc, prepared: null })),
+        'leaves the VIEW-CHANGE naming X out': viewChanges.slice(1),
+        'repeats another in its place': [viewChanges[1], viewChanges[1], viewChanges[2]],
+      }
+      let sequence = 1n
+      for (const [excuse, shown] of Object.entries(excuses)) {
+        // At X's own sequence and at later ones: raijin#68 was a rival that
+        // got through simply by using the next sequence.
+        await leader.prePrepare([k3, k4], 1n, sequence++, blockY, shown)
+        await settle()
+        for (const p of [p3, p4]) expect(p.consensus.phase, excuse).toBe(PBFTPhase.Idle)
+      }
+
+      // Re-proposing X is fine, so the rule is not simply "refuse everything".
+      await leader.prePrepare([k3, k4], 1n, 1n, blockX, viewChanges)
+      await settle()
+      for (const p of [p3, p4]) expect(p.consensus.phase).not.toBe(PBFTPhase.Idle)
+
+      for (const p of [p3, p4]) p.consensus.stop()
+    })
+
+    it('a leader whose own quorum did not name the certificate may propose afresh, if it shows that quorum', async () => {
+      // k3 and k4 heard of X from k1. The leader heard from k2, k3 and k4
+      // instead, none of which prepared X: so X cannot have been finalized,
+      // and the leader never knew about it.
+      const blockY = makeBlock(1n, k2, 0x22)
+      const { p3, p4, viewChanges } = await enterViewOneWith(await certify(makeBlock(1n, k1, 0x11)))
+      const without = [viewChanges[1], viewChanges[2], await puppet(k4).viewChange([], 1n, 1n)]
+
+      await puppet(k2).prePrepare([k3, k4], 1n, 2n, blockY, without)
+      await settle()
+      for (const p of [p3, p4]) expect(p.consensus.phase).not.toBe(PBFTPhase.Idle)
+
+      for (const p of [p3, p4]) p.consensus.stop()
+    })
+
+    it('of two certificates for one height, the one from the higher view is re-proposed', async () => {
+      const p3 = honestPeer(k3, validators)
+      const older = await certify(makeBlock(1n, k1, 0x11), 0n, 5n) // higher sequence, lower view
+      const newer = await certify(makeBlock(1n, k2, 0x22), 1n, 2n)
+
+      await puppet(k1).viewChange([k3], 2n, 5n, older)
+      await puppet(k2).viewChange([k3], 2n, 2n, newer)
+      await puppet(k4).viewChange([k3], 2n, 5n, older)
+      await settle()
+
+      expect(p3.consensus.currentView).toBe(2n)
+      expect(p3.consensus.exportSyncState().prePrepare?.digest).toEqual(newer.digest)
+      p3.consensus.stop()
+    })
+
+    it('a validator that already finalized the block still reports it, and votes again so others can finish', async () => {
+      const p1 = honestPeer(k1, validators)
+      const p2 = honestPeer(k2, validators)
+      const blockX = makeBlock(1n, k1, 0x11)
+      const digest = await ByzantinePeer.digestOf(blockX)
+
+      // k3 (honest) and k4 (the liar) vote only where p1 can hear them. p1
+      // finalizes X; p2 has the proposal but no quorum.
+      await p1.consensus.propose(blockX)
+      for (const key of [k3, k4]) {
+        await puppet(key).prepare([k1], 0n, 1n, digest)
+        await puppet(key).commit([k1], 0n, 1n, digest)
+      }
+      await settle()
+      expect(p1.finalized.map(blockTag)).toEqual([0x11])
+      expect(p2.finalized).toHaveLength(0)
+
+      // k3 goes quiet and k4 lies about having prepared X, so p1 is the only
+      // one left who can tell the new leader.
+      await puppet(k4).viewChange([k1, k2], 1n, 1n)
+      for (const p of [p1, p2]) p.timer.advance(600)
+      await settle()
+      expect(p2.consensus.currentView).toBe(1n)
+      expect(p2.consensus.exportSyncState().prePrepare?.digest).toEqual(digest)
+
+      // k3 is back. With p1 voting again, that makes a quorum.
+      await puppet(k3).prepare([k2], 1n, 1n, digest)
+      await puppet(k3).commit([k2], 1n, 1n, digest)
+      await settle()
+      expect(p2.finalized.map(blockTag)).toEqual([0x11])
+      expect(p1.finalized, 'and p1 does not execute it twice').toHaveLength(1)
+
+      for (const p of [p1, p2]) p.consensus.stop()
+    })
+
+    it('one validator cannot cast votes in the names of others', async () => {
+      const p1 = honestPeer(k1, validators)
+      const block = makeBlock(1n, k1, 0x11)
+      await p1.consensus.propose(block)
+      const digest = await ByzantinePeer.digestOf(block)
+      const liar = puppet(k4)
+      const signature = await liar.signVote('prepare', 0n, 1n, digest)
+      // Genuinely signed by k4 and sent by k4; only the name inside is wrong.
+      for (const from of [k2, k3, k4]) {
+        liar.sendTo(k1, { type: 'prepare', view: 0n, sequence: 1n, digest, from, signature })
+      }
+      await settle()
+      expect(p1.consensus.phase).toBe(PBFTPhase.PrePrepared)
+      p1.consensus.stop()
+    })
+
+    it('a quorum for one block does not prepare or finalize another', async () => {
+      const p2 = honestPeer(k2, validators)
+      const digestB = await ByzantinePeer.digestOf(makeBlock(1n, k1, 0x22))
+      await puppet(k1).prePrepare([k2], 0n, 1n, makeBlock(1n, k1, 0x11))
+      for (const key of [k1, k3, k4]) {
+        await puppet(key).prepare([k2], 0n, 1n, digestB)
+        await puppet(key).commit([k2], 0n, 1n, digestB)
+      }
+      await settle()
+      expect(p2.consensus.phase).toBe(PBFTPhase.PrePrepared)
+      expect(p2.finalized).toHaveLength(0)
+      expect(p2.consensus.exportSyncState().prepared).toBeNull()
+      p2.consensus.stop()
+    })
+
+    it('a second proposal for the same round gets no PREPARE', async () => {
+      const p2 = honestPeer(k2, validators)
+      const heard = new ByzantinePeer(k3, network.createTransport(k3), byzOpts(validators))
+      await puppet(k1).prePrepare([k2], 0n, 1n, makeBlock(1n, k1, 0x11))
+      await puppet(k1).prePrepare([k2], 0n, 1n, makeBlock(1n, k1, 0x22))
+      await settle()
+      expect(heard.overheardPrepares()).toHaveLength(1)
+      p2.consensus.stop()
     })
   })
 })

@@ -16,7 +16,7 @@
  * Run: npm run example:05
  */
 import assert from 'node:assert/strict'
-import { StateMachine, InMemoryStateStore } from '@johnhenry/raijin-core'
+import { StateMachine, InMemoryStateStore, merkleRoot } from '@johnhenry/raijin-core'
 import { PBFTConsensus, ValidatorSet, PBFTPhase } from '@johnhenry/raijin-consensus'
 
 // ── Quorum table ──────────────────────────────────────────────────────
@@ -73,7 +73,7 @@ await consensus.propose({
     number: 1n,
     parentHash: new Uint8Array(32),
     stateRoot: new Uint8Array(32),
-    txRoot: new Uint8Array(32),
+    txRoot: await merkleRoot([]), // must match `transactions`
     receiptRoot: new Uint8Array(32),
     timestamp: Date.now(),
     proposer: me,

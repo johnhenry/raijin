@@ -10,12 +10,21 @@
  * View changes handle leader failure: if the leader doesn't propose
  * within the timeout, validators request a view change to rotate
  * to the next leader.
+ *
+ * What keeps two views from finalizing different blocks at one height
+ * (raijin#68):
+ * - A validator that asks to leave a view stops voting in it, so its
+ *   VIEW-CHANGE is its last word on what it prepared there.
+ * - That VIEW-CHANGE carries its latest prepared certificate. Any quorum of
+ *   them overlaps any COMMIT quorum in an honest validator, so a block that may
+ *   have been finalized is always named; the new leader must re-propose it and
+ *   followers refuse anything else (see `permits`).
  */
 
 import type { Block, StateMachine, TransactionReceipt, SignatureVerifier } from '@johnhenry/raijin-core'
-import { hash, merkleRoot, encodeReceipt, encodeBlockHeader, equal, toHex, blockHash } from '@johnhenry/raijin-core'
+import { hash, merkleRoot, encodeReceipt, encodeBlockHeader, encodeTxSigned, equal, toHex, blockHash } from '@johnhenry/raijin-core'
 import { ValidatorSet } from './validator-set.js'
-import { voteDigest, NO_BLOCK_DIGEST, type VotePhase } from './vote.js'
+import { voteDigest, preparedDigest, type VotePhase } from './vote.js'
 import type {
   NetworkTransport,
   ConsensusTimer,
@@ -26,6 +35,7 @@ import type {
   CommitMessage,
   ViewChangeMessage,
   NewViewMessage,
+  PreparedCertificate,
   ConsensusSyncState,
 } from './types.js'
 import { PBFTPhase } from './types.js'
@@ -44,6 +54,13 @@ import { PBFTPhase } from './types.js'
  * further out is simply not buffered.
  */
 const MAX_SEQUENCE_LOOKAHEAD = 1n
+
+/**
+ * How many sequences one sender may have votes buffered for. Only reachable
+ * before a view's first proposal arrives, when there is no sequence to measure
+ * `MAX_SEQUENCE_LOOKAHEAD` from: the round being opened, and the next one.
+ */
+const MAX_BUFFERED_SEQUENCES = 2
 
 /**
  * Cap, in ms, for the exponential backoff between VIEW-CHANGE retries (see
@@ -94,6 +111,53 @@ export interface PBFTConfig {
   verify: SignatureVerifier
 }
 
+/** The certificate for block `number` prepared in the highest view, if any. */
+function latestPrepared(viewChanges: ViewChangeMessage[], number: bigint): PreparedCertificate | null {
+  let latest: PreparedCertificate | null = null
+  for (const { prepared } of viewChanges) {
+    if (prepared?.block.header.number !== number) continue
+    if (!latest || prepared.view > latest.view) latest = prepared
+  }
+  return latest
+}
+
+/**
+ * Whether the leader of a view entered on `viewChanges` (a verified quorum)
+ * may propose the block with this number and digest.
+ *
+ * If anyone prepared a block at that height, only the one from the highest
+ * view: an earlier one cannot have been finalized, or the later view would
+ * have had to re-propose it. If the only certificates are for LATER heights,
+ * this height is already decided and nothing new belongs there.
+ */
+function permits(viewChanges: ViewChangeMessage[], number: bigint, digest: Uint8Array): boolean {
+  const required = latestPrepared(viewChanges, number)
+  if (required) return equal(required.digest, digest)
+  return !viewChanges.some(({ prepared }) => prepared && prepared.block.header.number > number)
+}
+
+/**
+ * A block whose header can be completed after execution (see `#finishCommit`)
+ * without changing the original, which must keep hashing to its digest.
+ */
+function copyBlock(block: Block): Block {
+  return { ...block, header: { ...block.header } }
+}
+
+/**
+ * Whether `block`'s transactions are the ones its `txRoot` commits to. The
+ * consensus digest covers only the header, so without this a prepared header
+ * could be passed on with a different body.
+ */
+async function hasValidBody(block: Block): Promise<boolean> {
+  try {
+    const leaves = await Promise.all(block.transactions.map(async (tx) => hash(encodeTxSigned(tx))))
+    return equal(await merkleRoot(leaves), block.header.txRoot)
+  } catch {
+    return false // malformed transaction
+  }
+}
+
 export class PBFTConsensus {
   #identity: Uint8Array
   #identityHex: string
@@ -112,9 +176,22 @@ export class PBFTConsensus {
   #sequence = 0n
   #phase = PBFTPhase.Idle
   #running = false
+  /**
+   * The highest view this node has asked to move to. While it is above
+   * `#view` the node has left `#view`: it takes no further part in it, because
+   * a block it prepared now would be missing from the VIEW-CHANGE it already
+   * sent (raijin#68).
+   */
+  #viewChangeTarget = 0n
+  /**
+   * Whether this view's first proposal has been seen (or made). Until then the
+   * node cannot tell which sequence the leader will use, and a leader still
+   * owes its followers the quorum it entered on. View 0 needs neither.
+   */
+  #viewOpened = true
 
   // ── Message collection ──
-  // digest_hex → validator_hex → the actual signed message. Keeping the
+  // sequence:digest_hex → validator_hex → the actual signed message. Keeping the
   // message (not just a marker that its sender voted) is what lets
   // `exportSyncState` hand a rejoining peer real, independently-verifiable
   // votes instead of an assertion that a quorum happened.
@@ -186,24 +263,14 @@ export class PBFTConsensus {
    */
   #pendingPrePrepares = new Map<string, PrePrepareMessage>()
   /**
-   * Sequence → digest of the last block that reached a PREPARE quorum
-   * ("prepared certificate") at that sequence, across all views. Not
-   * cleared on view change. Serves two purposes: `#handlePrePrepare` uses
-   * it to refuse a *conflicting* re-proposal at an already-prepared
-   * sequence, and `#doViewChange` uses it (together with `#preparedBlock`)
-   * to automatically carry the prepared block itself forward into the new
-   * view when this node becomes the new leader.
+   * The last block this node saw reach a PREPARE quorum, with that quorum.
+   * Sent in every VIEW-CHANGE. Replaced only by a newer one: not cleared by a
+   * view change, nor when the block is finalized -- this node may be the only
+   * one left that can tell the next leader the block exists.
    */
-  #preparedCert = new Map<string, Uint8Array>()
-  /**
-   * Sequence → the actual `Block` behind `#preparedCert`'s digest for that
-   * sequence. `#preparedCert` alone is enough to *reject* a conflicting
-   * proposal, but re-proposing the original block needs its full content,
-   * not just the digest that commits to it — so this is kept alongside it
-   * with the same lifecycle (set in `#onPrepared`, deleted in
-   * `#onCommitted`, never cleared by a view change).
-   */
-  #preparedBlock = new Map<string, Block>()
+  #prepared: PreparedCertificate | null = null
+  /** The validator-set epoch `#prepared` was signed under. */
+  #preparedEpoch: Promise<Uint8Array> | null = null
   /**
    * The number and canonical hash (see `blockHash`) of the last block this
    * node has actually applied to its state machine — this node's own view
@@ -222,6 +289,9 @@ export class PBFTConsensus {
    */
   #lastFinalizedNumber = 0n
   #lastFinalizedHash: Uint8Array = new Uint8Array(32)
+  /** Consensus digest of that block (its hash BEFORE execution completed the
+   *  header), or null if it was adopted rather than finalized here. */
+  #lastFinalizedDigest: Uint8Array | null = null
   /**
    * The in-progress apply-and-finalize sequence for the block that just
    * reached a COMMIT quorum, if any (see `#onCommitted`/`#finishCommit`).
@@ -314,46 +384,68 @@ export class PBFTConsensus {
 
   /** Propose a block (called by the leader). */
   async propose(block: Block): Promise<void> {
+    this.#assertCanPropose()
+    const digest = await hash(this.#serializeBlockHeader(block))
+    if (!(await hasValidBody(block))) throw new Error('Block txRoot does not match its transactions')
+    this.#assertCanPropose() // the view may have moved on while hashing
+
+    this.#sequence++
+    await this.#openRound(block, digest)
+  }
+
+  #assertCanPropose(): void {
     if (!this.isLeader) throw new Error('Only the leader can propose')
+    if (this.#viewChangeTarget > this.#view) throw new Error('Cannot propose while leaving the view')
     if (this.#phase !== PBFTPhase.Idle) throw new Error('Already in consensus round')
+  }
 
-    const blockBytes = this.#serializeBlockHeader(block)
-    const digest = await hash(blockBytes)
-
+  /**
+   * Start a round for `block` at the current (view, sequence): PRE-PREPARE it
+   * and add this node's own PREPARE. Claims the round synchronously, before
+   * anything else can propose.
+   */
+  async #openRound(block: Block, digest: Uint8Array): Promise<void> {
+    const view = this.#view
+    const sequence = this.#sequence
+    const viewChanges = this.#viewOpened ? [] : [...this.#viewJustification]
+    this.#viewOpened = true
     this.#pendingBlock = block
     this.#pendingDigest = digest
-    this.#sequence++
     this.#phase = PBFTPhase.PrePrepared
 
     // Broadcast PRE-PREPARE, signed so that acceptance does not rest on the
     // transport's `from` alone.
+    const signature = await this.#signVote('pre-prepare', view, sequence, digest)
+    if (!this.#votesIn(view)) return
     const msg: PrePrepareMessage = {
       type: 'pre-prepare',
-      view: this.#view,
-      sequence: this.#sequence,
+      view,
+      sequence,
       block,
       digest,
       from: this.#identity,
-      signature: await this.#signVote('pre-prepare', this.#view, this.#sequence, digest),
+      signature,
+      viewChanges,
     }
     this.#pendingPrePrepare = msg
     this.#transport.broadcast(msg)
 
     // Leader also sends PREPARE so other peers can count it
-    const prepareSignature = await this.#signVote('prepare', this.#view, this.#sequence, digest)
-    const prepare: PrepareMessage = {
-      type: 'prepare',
-      view: this.#view,
-      sequence: this.#sequence,
-      digest,
-      from: this.#identity,
-      signature: prepareSignature,
-    }
-    this.#transport.broadcast(prepare)
-    await this.#addPrepare(prepare)
+    if (!(await this.#sendPrepare(view, sequence, digest))) return
 
     // Reset view timer (we're making progress)
     this.#resetViewTimer()
+  }
+
+  /** Broadcast and count this node's own PREPARE. False if the node left the
+   *  view while signing, in which case nothing was sent. */
+  async #sendPrepare(view: bigint, sequence: bigint, digest: Uint8Array): Promise<boolean> {
+    const signature = await this.#signVote('prepare', view, sequence, digest)
+    if (!this.#votesIn(view)) return false
+    const prepare: PrepareMessage = { type: 'prepare', view, sequence, digest, from: this.#identity, signature }
+    this.#transport.broadcast(prepare)
+    await this.#addPrepare(prepare)
+    return true
   }
 
   /** Register a callback for when a block is finalized. */
@@ -440,6 +532,7 @@ export class PBFTConsensus {
     if (block.header.number < this.#lastFinalizedNumber) return
     if (block.header.number === this.#lastFinalizedNumber && block.header.number !== 0n) return
     this.#lastFinalizedNumber = block.header.number
+    this.#lastFinalizedDigest = null
     this.#lastFinalizedHash = await blockHash(block)
   }
 
@@ -450,14 +543,15 @@ export class PBFTConsensus {
    * mid-round.
    */
   exportSyncState(): ConsensusSyncState {
-    const digestKey = this.#pendingDigest ? toHex(this.#pendingDigest) : null
+    const roundKey = this.#pendingDigest ? this.#roundKey(this.#sequence, this.#pendingDigest) : null
     return {
       view: this.#view,
       viewChangeJustification: [...this.#viewJustification],
+      prepared: this.#prepared,
       sequence: this.#sequence,
       prePrepare: this.#pendingPrePrepare,
-      prepares: digestKey ? [...(this.#prepares.get(digestKey)?.values() ?? [])] : [],
-      commits: digestKey ? [...(this.#commits.get(digestKey)?.values() ?? [])] : [],
+      prepares: roundKey ? [...(this.#prepares.get(roundKey)?.values() ?? [])] : [],
+      commits: roundKey ? [...(this.#commits.get(roundKey)?.values() ?? [])] : [],
     }
   }
 
@@ -477,6 +571,8 @@ export class PBFTConsensus {
    *    exactly the check `#handleNewView` applies to an unsolicited
    *    NEW-VIEW, because that is what this is: a NEW-VIEW obtained out of
    *    band instead of over the wire.
+   *  - The peer's prepared certificate is adopted only if its PREPARE quorum
+   *    checks out and it is newer than this node's own; otherwise it is ignored.
    *  - The in-flight round (if any) is adopted by replaying its PRE-PREPARE
    *    and PREPARE/COMMIT votes through `#handlePrePrepare`/`#handlePrepare`/
    *    `#handleCommit` — the exact authenticated path a live message takes,
@@ -489,18 +585,22 @@ export class PBFTConsensus {
    */
   async importSyncState(state: ConsensusSyncState): Promise<void> {
     if (state.view > this.#view) {
-      if (state.view > 0n) {
-        const verified = await this.#verifyViewChangeQuorum(state.view, state.viewChangeJustification)
-        if (!verified) {
-          throw new Error(
-            `importSyncState: view-change justification for view ${state.view} does not meet quorum`,
-          )
-        }
-        // Seed `#viewChanges` with the verified quorum -- see
-        // `#seedViewChangeQuorum`'s docs (shared with `#handleNewView`).
-        this.#seedViewChangeQuorum(state.view, state.viewChangeJustification)
+      const verified = await this.#verifyViewChangeQuorum(state.view, state.viewChangeJustification)
+      if (!verified) {
+        throw new Error(
+          `importSyncState: view-change justification for view ${state.view} does not meet quorum`,
+        )
       }
-      await this.#doViewChange(state.view)
+      // Seed `#viewChanges` with the verified quorum -- see
+      // `#seedViewChangeQuorum`'s docs (shared with `#handleNewView`).
+      this.#seedViewChangeQuorum(state.view, verified)
+      // With a round already in flight, join that one (below) rather than
+      // opening the view a second time if this node happens to lead it.
+      await this.#doViewChange(state.view, state.prePrepare === null)
+    }
+
+    if (state.prepared && await this.#verifyCertificate(state.prepared, state.view + 1n)) {
+      this.#recordPrepared(state.prepared)
     }
 
     // Catch the sequence counter up even when there's no in-flight round to
@@ -530,6 +630,10 @@ export class PBFTConsensus {
   async #handleMessage(from: Uint8Array, msg: ConsensusMessage): Promise<void> {
     if (!this.#running) return
     if (!this.#validators.has(from)) return // Ignore non-validators
+    // Signatures are checked against `from`, but votes are counted and passed
+    // on under the message's own `from`. Were the two allowed to differ, one
+    // validator could cast everybody's votes.
+    if ('from' in msg && !equal(msg.from, from)) return
 
     switch (msg.type) {
       case 'pre-prepare': return this.#handlePrePrepare(from, msg)
@@ -545,8 +649,8 @@ export class PBFTConsensus {
     const leader = this.#validators.leaderForView(msg.view)
     if (!equal(from, leader)) return
 
-    // View must match
-    if (msg.view !== this.#view) return
+    // View must match, and we must still be taking part in it
+    if (!this.#votesIn(msg.view)) return
 
     // Verify digest
     const blockBytes = this.#serializeBlockHeader(msg.block)
@@ -556,6 +660,14 @@ export class PBFTConsensus {
     // Verify the leader actually signed this proposal. `from` comes from the
     // transport; the signature is what makes it mean something.
     if (!(await this.#verifyVote('pre-prepare', msg.view, msg.sequence, digest, msg.signature, from))) return
+    if (!(await hasValidBody(msg.block))) return
+
+    // Did the leader honour what was prepared in earlier views (raijin#68)?
+    const permitted = await this.#isPermitted(msg, digest)
+
+    // Everything from here to accepting the proposal is synchronous, so two
+    // proposals verified concurrently cannot both be accepted.
+    if (!this.#votesIn(msg.view)) return
 
     // Only gate on sequence while a round is genuinely IN FLIGHT for this
     // node (`#phase !== Idle`) — that is precisely the scenario raijin#47
@@ -583,21 +695,22 @@ export class PBFTConsensus {
     // actual, independent safety net; this check only prevents abandoning
     // a round already in progress.
     if (this.#phase !== PBFTPhase.Idle) {
-      if (msg.sequence < this.#sequence) return // stale -- we're already past this
-      if (msg.sequence > this.#sequence) {
-        if (msg.sequence > this.#sequence + MAX_SEQUENCE_LOOKAHEAD) return // too far ahead, drop
-        this.#pendingPrePrepares.set(this.#bufferKey(msg.view, msg.sequence), msg)
-        return
-      }
+      // Stale, or a second proposal for the round we're on: voting for that
+      // too would let one view produce two prepared certificates.
+      if (msg.sequence <= this.#sequence) return
+      if (msg.sequence > this.#sequence + MAX_SEQUENCE_LOOKAHEAD) return // too far ahead, drop
+      this.#pendingPrePrepares.set(this.#bufferKey(msg.view, msg.sequence), msg)
+      return
     }
 
-    // Partial view-change safety mitigation: if this sequence was already
-    // validly prepared (a quorum of PREPARE votes) at some prior view, refuse to
-    // accept a *different* block for the same sequence. We can't yet
-    // automatically carry the old block forward, but we must not let a new
-    // leader silently override an already-prepared one. See #doViewChange.
-    const cert = this.#preparedCert.get(msg.sequence.toString())
-    if (cert && !equal(cert, digest)) return
+    // The new leader is re-proposing the block we finalized last, for peers
+    // that did not see it finalize. They need our votes to catch up.
+    if (!this.#viewOpened && this.#lastFinalizedDigest && equal(digest, this.#lastFinalizedDigest)) {
+      await this.#revoteFinalized(msg)
+      return
+    }
+
+    if (!permitted) return
 
     // Validate the proposed BLOCK's own number/parent against this node's
     // actual chain tip *now*, before PREPAREing it -- not only in
@@ -626,19 +739,9 @@ export class PBFTConsensus {
     this.#pendingPrePrepare = msg
     this.#sequence = msg.sequence
     this.#phase = PBFTPhase.PrePrepared
+    this.#viewOpened = true
 
-    // Send PREPARE
-    const signature = await this.#signVote('prepare', this.#view, this.#sequence, digest)
-    const prepare: PrepareMessage = {
-      type: 'prepare',
-      view: this.#view,
-      sequence: this.#sequence,
-      digest,
-      from: this.#identity,
-      signature,
-    }
-    this.#transport.broadcast(prepare)
-    await this.#addPrepare(prepare)
+    if (!(await this.#sendPrepare(msg.view, msg.sequence, digest))) return
 
     // Now that we know (view, sequence), replay any PREPARE/COMMIT that
     // arrived for it before we did — see `#pendingPrepares`/`#pendingCommits`.
@@ -647,38 +750,75 @@ export class PBFTConsensus {
     this.#resetViewTimer()
   }
 
+  /**
+   * Whether the leader may propose this block in this view (see `permits`).
+   * Our own quorum usually settles it. If it does not, the leader may have
+   * entered on a different one, so check the quorum it sent instead.
+   */
+  async #isPermitted(msg: PrePrepareMessage, digest: Uint8Array): Promise<boolean> {
+    if (msg.view === 0n) return true
+    const { number } = msg.block.header
+    if (permits(this.#viewJustification, number, digest)) return true
+    const verified = await this.#verifyViewChangeQuorum(msg.view, msg.viewChanges)
+    return verified !== null && permits(verified, number, digest)
+  }
+
+  /**
+   * PREPARE and COMMIT the block this node already finalized, in a view that
+   * re-proposes it. Nothing is executed again. The view timer keeps running:
+   * for this node it is not progress.
+   */
+  async #revoteFinalized({ view, sequence, digest }: PrePrepareMessage): Promise<void> {
+    this.#sequence = sequence
+    this.#viewOpened = true
+    this.#takeBuffered(view, sequence)
+
+    for (const type of ['prepare', 'commit'] as const) {
+      const signature = await this.#signVote(type, view, sequence, digest)
+      if (!this.#votesIn(view)) return
+      this.#transport.broadcast({ type, view, sequence, digest, from: this.#identity, signature })
+    }
+  }
+
   async #handlePrepare(from: Uint8Array, msg: PrepareMessage): Promise<void> {
-    if (msg.view !== this.#view) return
-    // A correct peer votes at most one sequence ahead of us under this
-    // (unpipelined) protocol; anything further is not worth buffering.
-    if (msg.sequence < this.#sequence || msg.sequence > this.#sequence + MAX_SEQUENCE_LOOKAHEAD) return
+    if (!(await this.#admitVote('prepare', from, msg))) return
 
-    if (!(await this.#verifyVote('prepare', msg.view, msg.sequence, msg.digest, msg.signature, from))) return
-
-    if (msg.sequence === this.#sequence) {
+    if (this.#viewOpened && msg.sequence === this.#sequence) {
       await this.#addPrepare(msg)
       return
     }
 
-    // Ahead of us: we haven't seen this round's PRE-PREPARE yet (it may
-    // simply not have arrived — see the class-level note on buffering).
-    // Hold it; `#handlePrePrepare` replays it once the PRE-PREPARE for
+    // We haven't seen this round's PRE-PREPARE yet (it may simply not have
+    // arrived — see the class-level note on buffering). Hold the vote;
+    // `#handlePrePrepare` replays it once the PRE-PREPARE for
     // (msg.view, msg.sequence) is accepted.
-    this.#bufferVote(this.#pendingPrepares, msg.view, msg.sequence, from, msg)
+    this.#bufferVote(this.#pendingPrepares, from, msg)
   }
 
   async #handleCommit(from: Uint8Array, msg: CommitMessage): Promise<void> {
-    if (msg.view !== this.#view) return
-    if (msg.sequence < this.#sequence || msg.sequence > this.#sequence + MAX_SEQUENCE_LOOKAHEAD) return
+    if (!(await this.#admitVote('commit', from, msg))) return
 
-    if (!(await this.#verifyVote('commit', msg.view, msg.sequence, msg.digest, msg.signature, from))) return
-
-    if (msg.sequence === this.#sequence) {
+    if (this.#viewOpened && msg.sequence === this.#sequence) {
       await this.#addCommit(msg)
       return
     }
 
-    this.#bufferVote(this.#pendingCommits, msg.view, msg.sequence, from, msg)
+    this.#bufferVote(this.#pendingCommits, from, msg)
+  }
+
+  /** Whether a vote is relevant to where this node is now, and genuine. */
+  async #admitVote(phase: 'prepare' | 'commit', from: Uint8Array, msg: PrepareMessage | CommitMessage): Promise<boolean> {
+    const relevant = () => {
+      if (!this.#votesIn(msg.view)) return false
+      // Before the view's first proposal any sequence could be the leader's.
+      if (!this.#viewOpened) return true
+      // A correct peer votes at most one sequence ahead of us under this
+      // (unpipelined) protocol; anything further is not worth buffering.
+      return msg.sequence >= this.#sequence && msg.sequence <= this.#sequence + MAX_SEQUENCE_LOOKAHEAD
+    }
+    return relevant()
+      && await this.#verifyVote(phase, msg.view, msg.sequence, msg.digest, msg.signature, from)
+      && relevant() // things may have moved while verifying
   }
 
   async #handleViewChange(from: Uint8Array, msg: ViewChangeMessage): Promise<void> {
@@ -708,15 +848,21 @@ export class PBFTConsensus {
       return
     }
 
-    if (!(await this.#verifyVote('view-change', msg.newView, msg.sequence, NO_BLOCK_DIGEST, msg.signature, from))) return
+    if (!(await this.#verifyViewChange(msg))) return
+    if (msg.newView <= this.#view) return // got there while verifying
 
+    await this.#countViewChange(msg)
+  }
+
+  /** Count a verified VIEW-CHANGE, entering the view once there is a quorum. */
+  async #countViewChange(msg: ViewChangeMessage): Promise<void> {
     const key = msg.newView.toString()
     if (!this.#viewChanges.has(key)) {
       this.#viewChanges.set(key, new Map())
     }
     // Dedup by sender: a single validator (Byzantine or just re-broadcasting)
     // must not be able to count more than once toward the quorum.
-    this.#viewChanges.get(key)!.set(toHex(from), msg)
+    this.#viewChanges.get(key)!.set(toHex(msg.from), msg)
 
     const count = this.#viewChanges.get(key)!.size
     if (count >= this.#validators.quorumSize()) {
@@ -739,7 +885,8 @@ export class PBFTConsensus {
     // one message carrying a recorded quorum.
     if (msg.view <= this.#view) return
 
-    if (!(await this.#verifyViewChangeQuorum(msg.view, msg.viewChanges))) return
+    const verified = await this.#verifyViewChangeQuorum(msg.view, msg.viewChanges)
+    if (!verified || msg.view <= this.#view) return
 
     // Seed `#viewChanges` with the verified quorum so `#doViewChange`
     // captures it into `#viewJustification` exactly as it would for a
@@ -749,7 +896,7 @@ export class PBFTConsensus {
     // with a stale VIEW-CHANGE, or in a further re-broadcast/export -- even
     // though the quorum it just verified is exactly as real as one it
     // would have collected live).
-    this.#seedViewChangeQuorum(msg.view, msg.viewChanges)
+    this.#seedViewChangeQuorum(msg.view, verified)
     await this.#doViewChange(msg.view)
   }
 
@@ -763,42 +910,81 @@ export class PBFTConsensus {
    */
   #seedViewChangeQuorum(view: bigint, viewChanges: ViewChangeMessage[]): void {
     const map = new Map<string, ViewChangeMessage>()
-    for (const vc of viewChanges) {
-      if (vc.newView === view) map.set(toHex(vc.from), vc)
-    }
+    for (const vc of viewChanges) map.set(toHex(vc.from), vc)
     this.#viewChanges.set(view.toString(), map)
   }
 
   /**
-   * Whether `viewChanges` contains a real quorum (`n - f`) of validly-signed,
-   * distinct-sender VIEW-CHANGE messages all naming `view`. Shared by
-   * `#handleNewView` (an unsolicited NEW-VIEW arriving over the wire) and
+   * The valid, distinct-sender VIEW-CHANGE messages for `view` among
+   * `viewChanges`, or null if they are fewer than a quorum (`n - f`). Shared by
+   * `#handleNewView` (an unsolicited NEW-VIEW arriving over the wire),
    * `importSyncState` (a NEW-VIEW-shaped claim arriving out of band from a
-   * sync peer) — both are "someone claims this view is justified", and
-   * neither may be believed without doing this check.
+   * sync peer) and `#isPermitted` (the quorum a leader says it entered on) —
+   * all are "someone claims this view is justified", and none may be believed
+   * without doing this check. Use only what this returns: the input may hold
+   * junk alongside a genuine quorum.
    */
-  async #verifyViewChangeQuorum(view: bigint, viewChanges: ViewChangeMessage[]): Promise<boolean> {
-    const seenSenders = new Set<string>()
+  async #verifyViewChangeQuorum(view: bigint, viewChanges: ViewChangeMessage[]): Promise<ViewChangeMessage[] | null> {
+    if (viewChanges.length > this.#validators.size) return null
+    const verified = new Map<string, ViewChangeMessage>()
 
     for (const vc of viewChanges) {
       if (vc.newView !== view) continue
-      if (!this.#validators.has(vc.from)) continue
 
       const hex = toHex(vc.from)
-      if (seenSenders.has(hex)) continue // dedup by sender
+      if (verified.has(hex)) continue // dedup by sender
 
-      if (!(await this.#verifyVote('view-change', vc.newView, vc.sequence, NO_BLOCK_DIGEST, vc.signature, vc.from))) continue
-
-      seenSenders.add(hex)
+      if (await this.#verifyViewChange(vc)) verified.set(hex, vc)
     }
 
-    return seenSenders.size >= this.#validators.quorumSize()
+    return verified.size >= this.#validators.quorumSize() ? [...verified.values()] : null
+  }
+
+  /** Whether a VIEW-CHANGE is from a validator, signed over the certificate it
+   *  carries, and that certificate is genuine. */
+  async #verifyViewChange(vc: ViewChangeMessage): Promise<boolean> {
+    if (!this.#validators.has(vc.from)) return false
+    const digest = await preparedDigest(vc.prepared)
+    if (!(await this.#verifyVote('view-change', vc.newView, vc.sequence, digest, vc.signature, vc.from))) return false
+    return !vc.prepared || this.#verifyCertificate(vc.prepared, vc.newView)
+  }
+
+  /**
+   * Whether `cert` proves that a quorum prepared its block in a view before
+   * `beforeView`: the block (header and body) is the one the digest names, and
+   * `n - f` distinct validators signed a PREPARE for exactly that round.
+   */
+  async #verifyCertificate(cert: PreparedCertificate, beforeView: bigint): Promise<boolean> {
+    if (cert.view >= beforeView) return false
+    if (cert.prepares.length > this.#validators.size) return false
+    if (!(await hasValidBody(cert.block))) return false
+    if (!equal(await hash(this.#serializeBlockHeader(cert.block)), cert.digest)) return false
+
+    const votes = new Map(cert.prepares
+      .filter((p) => p.view === cert.view && p.sequence === cert.sequence && equal(p.digest, cert.digest))
+      .filter((p) => this.#validators.has(p.from))
+      .map((p) => [toHex(p.from), p])) // one per sender
+    const valid = await Promise.all([...votes.values()].map((p) =>
+      this.#verifyVote('prepare', p.view, p.sequence, p.digest, p.signature, p.from)))
+    return valid.filter(Boolean).length >= this.#validators.quorumSize()
+  }
+
+  /** Keep `cert` if it is newer than the one we have. */
+  #recordPrepared(cert: PreparedCertificate): void {
+    const current = this.#prepared
+    if (current) {
+      const ahead = cert.block.header.number - current.block.header.number
+      if (ahead < 0n || (ahead === 0n && cert.view <= current.view)) return
+    }
+    this.#prepared = cert
+    this.#preparedEpoch = this.#validators.epoch()
   }
 
   // ── Prepare/Commit collection ───────────────────────────────────────
 
   async #addPrepare(msg: PrepareMessage): Promise<void> {
-    const key = toHex(msg.digest)
+    if (msg.view !== this.#view) return // counted per view; this one is over
+    const key = this.#roundKey(msg.sequence, msg.digest)
     if (!this.#prepares.has(key)) {
       this.#prepares.set(key, new Map())
     }
@@ -808,42 +994,45 @@ export class PBFTConsensus {
 
     // Check quorum
     if (this.#prepares.get(key)!.size >= this.#validators.quorumSize()) {
-      await this.#onPrepared(msg.digest)
+      await this.#onPrepared(msg)
     }
   }
 
-  async #onPrepared(digest: Uint8Array): Promise<void> {
-    if (this.#phase !== PBFTPhase.PrePrepared) return
-    this.#phase = PBFTPhase.Prepared
+  /** Whether a vote is for the very block this node is deciding on. A quorum
+   *  for some other block says nothing about ours. */
+  #isForPending(vote: PrepareMessage | CommitMessage): boolean {
+    return vote.sequence === this.#sequence
+      && this.#pendingDigest !== null
+      && equal(vote.digest, this.#pendingDigest)
+  }
 
-    // Record the prepared certificate — and the block it certifies — for
-    // this sequence (see #preparedCert / #preparedBlock docs). Both survive
-    // view changes: the digest so a later view can't silently override an
-    // already-prepared block with a conflicting one, the block so that if
-    // *this* node becomes the new leader it can automatically re-propose
-    // the very block it already prepared rather than only being able to
-    // reject conflicts.
-    this.#preparedCert.set(this.#sequence.toString(), digest)
-    if (this.#pendingBlock) {
-      this.#preparedBlock.set(this.#sequence.toString(), this.#pendingBlock)
-    }
+  async #onPrepared(vote: PrepareMessage): Promise<void> {
+    if (this.#phase !== PBFTPhase.PrePrepared || !this.#pendingBlock) return
+    if (!this.#isForPending(vote) || !this.#votesIn(vote.view)) return
+    this.#phase = PBFTPhase.Prepared
+    const { view, sequence, digest } = vote
+
+    // Record the certificate before the COMMIT below goes out: a block we
+    // voted to commit must never be missing from a later VIEW-CHANGE of ours.
+    this.#recordPrepared({
+      view,
+      sequence,
+      digest,
+      block: copyBlock(this.#pendingBlock),
+      prepares: [...this.#prepares.get(this.#roundKey(sequence, digest))!.values()],
+    })
 
     // Sign the digest and send COMMIT
-    const signature = await this.#signVote('commit', this.#view, this.#sequence, digest)
-    const commit: CommitMessage = {
-      type: 'commit',
-      view: this.#view,
-      sequence: this.#sequence,
-      digest,
-      from: this.#identity,
-      signature,
-    }
+    const signature = await this.#signVote('commit', view, sequence, digest)
+    if (!this.#votesIn(view)) return
+    const commit: CommitMessage = { type: 'commit', view, sequence, digest, from: this.#identity, signature }
     this.#transport.broadcast(commit)
     await this.#addCommit(commit)
   }
 
   async #addCommit(msg: CommitMessage): Promise<void> {
-    const key = toHex(msg.digest)
+    if (msg.view !== this.#view) return
+    const key = this.#roundKey(msg.sequence, msg.digest)
     if (!this.#commits.has(key)) {
       this.#commits.set(key, new Map())
     }
@@ -851,13 +1040,13 @@ export class PBFTConsensus {
 
     // Check quorum
     if (this.#commits.get(key)!.size >= this.#validators.quorumSize()) {
-      await this.#onCommitted(msg.digest)
+      await this.#onCommitted(msg)
     }
   }
 
-  async #onCommitted(digest: Uint8Array): Promise<void> {
+  async #onCommitted(vote: CommitMessage): Promise<void> {
     if (this.#phase !== PBFTPhase.Prepared) return
-    if (!this.#pendingBlock) return
+    if (!this.#pendingBlock || !this.#isForPending(vote)) return
     this.#phase = PBFTPhase.Committed
 
     // Defense in depth, independent of the ordering fix above (raijin#47):
@@ -902,7 +1091,7 @@ export class PBFTConsensus {
     // and every `onBlockFinalized` listener (including the one that sets
     // `ValidatorNode#latestBlock`) have already run.
     const block = this.#pendingBlock
-    this.#applyingBlock = this.#finishCommit(block)
+    this.#applyingBlock = this.#finishCommit(block, vote.digest)
     try {
       await this.#applyingBlock
     } finally {
@@ -916,7 +1105,7 @@ export class PBFTConsensus {
    * just the `StateMachine.applyBlock` call -- can be tracked as a single
    * promise under `#applyingBlock` (see its call site above and raijin#51).
    */
-  async #finishCommit(block: Block): Promise<void> {
+  async #finishCommit(block: Block, digest: Uint8Array): Promise<void> {
     const receipts = await this.#stateMachine.applyBlock(block)
 
     // The digest agreed upon during PRE-PREPARE/PREPARE/COMMIT was
@@ -942,6 +1131,7 @@ export class PBFTConsensus {
     // real chain never produces, and the very next block would then fail
     // this same parent-hash check.
     this.#lastFinalizedNumber = block.header.number
+    this.#lastFinalizedDigest = digest
     this.#lastFinalizedHash = await blockHash(block)
 
     const finalizedSequence = this.#sequence
@@ -958,11 +1148,8 @@ export class PBFTConsensus {
     this.#pendingPrePrepare = null
     this.#prepares.clear()
     this.#commits.clear()
-    // This sequence is finalized — no future view change can conflict with
-    // it, so the prepared-certificate guard (and the block it would have
-    // carried forward) is no longer needed for it.
-    this.#preparedCert.delete(finalizedSequence.toString())
-    this.#preparedBlock.delete(finalizedSequence.toString())
+    // `#prepared` stays: peers may not have finalized this block yet, and the
+    // next leader has to hear about it from someone (raijin#68).
 
     // A PRE-PREPARE for the round right after this one may have arrived
     // while we were still finishing this round and been buffered rather
@@ -994,18 +1181,31 @@ export class PBFTConsensus {
 
   async #requestViewChange(): Promise<void> {
     const newView = this.#view + 1n
-    const signature = await this.#signVote('view-change', newView, this.#sequence, NO_BLOCK_DIGEST)
+    const sequence = this.#sequence
+    // From this line on we no longer vote in the current view, so `#prepared`
+    // is final as far as that view is concerned.
+    this.#viewChangeTarget = newView
+
+    // Peers reject a VIEW-CHANGE whose certificate they cannot verify, and
+    // once the validator set changes nobody can verify ours: its PREPAREs were
+    // signed under the old set, and are no evidence to the new one.
+    let prepared = this.#prepared
+    if (prepared && !equal((await this.#preparedEpoch)!, await this.#validators.epoch())) prepared = null
+
+    const signature = await this.#signVote('view-change', newView, sequence, await preparedDigest(prepared))
+    if (!this.#running || this.#view >= newView) return
     const msg: ViewChangeMessage = {
       type: 'view-change',
       newView,
-      sequence: this.#sequence,
+      sequence,
+      prepared,
       from: this.#identity,
       signature,
     }
     this.#transport.broadcast(msg)
 
-    // Also process our own view-change
-    await this.#handleViewChange(this.#identity, msg)
+    // Also count our own view-change
+    await this.#countViewChange(msg)
 
     // If that alone didn't complete the view change -- no quorum yet, e.g.
     // this node is on the healthy side of a partition, or it's simply the
@@ -1046,20 +1246,20 @@ export class PBFTConsensus {
   }
 
   /**
-   * Apply a view change, carrying forward the highest prepared certificate
-   * from the old view: if this node becomes the new leader and already
-   * holds a prepared certificate (`#preparedCert` + `#preparedBlock`) for
-   * the current sequence, it automatically re-proposes that exact block
-   * under the new view instead of waiting for a fresh `propose()` call —
-   * which is what closes the gap `#preparedCert` alone could only guard
-   * (reject a conflicting re-proposal) but not fix (get the original block
-   * re-proposed so the round can still finalize). A new leader that never
-   * itself prepared the block (e.g. it was on the far side of a partition)
-   * has no certificate to carry and falls back to normal block production;
-   * `#handlePrePrepare`'s `#preparedCert` check still protects that case
-   * against a conflicting proposal from anyone.
+   * Enter `newView`, for which `#viewChanges` holds a verified quorum.
+   *
+   * If this node leads it, it re-proposes the block its quorum obliges it to
+   * (see `permits`), or failing that one it prepared itself, without waiting
+   * for a `propose()` call. Only a block at the next height counts: one at or
+   * behind our finalized head has nothing left to decide (raijin#50). With
+   * nothing to carry, normal block production resumes.
+   *
+   * `mayPropose` false suppresses the re-proposal (see `importSyncState`).
    */
-  async #doViewChange(newView: bigint): Promise<void> {
+  async #doViewChange(newView: bigint, mayPropose = true): Promise<void> {
+    // A block that reached its COMMIT quorum is decided; let it finish
+    // applying before the round it belongs to is cleared.
+    if (this.#applyingBlock) await this.whenIdle()
     if (newView <= this.#view) return
 
     // Capture the quorum that justifies `newView` before `#viewChanges` is
@@ -1090,6 +1290,7 @@ export class PBFTConsensus {
     }
 
     this.#view = newView
+    this.#viewOpened = false
     this.#phase = PBFTPhase.Idle
     this.#pendingBlock = null
     this.#pendingDigest = null
@@ -1102,88 +1303,32 @@ export class PBFTConsensus {
     // ever be replayed once the view has moved on. Same for a buffered
     // early PRE-PREPARE (see `#handlePrePrepare`, raijin#47) — it was only
     // ever accepted from the leader of the OLD view, and view-change carries
-    // the prepared block forward through `#reProposeCarried` instead, not
-    // through anything sitting in this buffer.
+    // the prepared block forward through its certificate instead, not through
+    // anything sitting in this buffer.
     this.#pendingPrepares.clear()
     this.#pendingCommits.clear()
     this.#pendingPrePrepares.clear()
+
+    const next = this.#lastFinalizedNumber + 1n
+    const own = this.#prepared?.block.header.number === next ? this.#prepared : null
+    const carried = this.isLeader && mayPropose
+      ? latestPrepared(this.#viewJustification, next) ?? own
+      : null
+
+    // Claims the round right away, so a handler below cannot propose first.
+    let reProposal: Promise<void> | null = null
+    if (carried) {
+      if (carried.sequence > this.#sequence) this.#sequence = carried.sequence
+      reProposal = this.#openRound(copyBlock(carried.block), carried.digest)
+    }
 
     for (const handler of this.#onViewChange) {
       handler(newView)
     }
 
-    if (this.isLeader) {
-      const seqKey = this.#sequence.toString()
-      const carriedDigest = this.#preparedCert.get(seqKey)
-      const carriedBlock = this.#preparedBlock.get(seqKey)
-      // Guard against carrying forward a block that is already
-      // at-or-behind this node's own finalized head (raijin#50). Without
-      // this, a block prepared before it was known to be stale (e.g. from
-      // a lagging leader, in a build predating the PRE-PREPARE-time check
-      // above) keeps getting re-proposed by whichever node becomes leader
-      // next, forever: every node still refuses to *apply* it in
-      // `#onCommitted` (its number/parent no longer matches the tip), that
-      // refusal triggers yet another view change, and the next leader
-      // carries forward the exact same stale prepared block again.
-      if (carriedDigest && carriedBlock && carriedBlock.header.number > this.#lastFinalizedNumber) {
-        await this.#reProposeCarried(carriedBlock, carriedDigest)
-      } else {
-        // Either nothing was prepared for this sequence, or what was
-        // prepared is stale -- drop the stale entry so it can't keep
-        // rejecting a fresh, correctly-numbered proposal at this sequence
-        // via the conflicting-proposal check in `#handlePrePrepare`
-        // (`cert && !equal(cert, digest)`), and start block production
-        // fresh instead.
-        if (carriedDigest || carriedBlock) {
-          this.#preparedCert.delete(seqKey)
-          this.#preparedBlock.delete(seqKey)
-        }
-        this.#startBlockTimer()
-      }
-    }
+    if (reProposal) await reProposal
+    else if (this.isLeader) this.#startBlockTimer()
     this.#resetViewTimer()
-  }
-
-  /**
-   * Re-propose, under the new (current) view, a block that already reached
-   * a PREPARE quorum at the current sequence in a prior view. Mirrors
-   * `propose()`'s PRE-PREPARE/PREPARE broadcast, except the sequence is not
-   * incremented and the digest is not recomputed — every honest replica
-   * that prepared this block already agrees on that exact digest, and
-   * recomputing it could only reproduce it or paper over a bug, never
-   * legitimately change it.
-   */
-  async #reProposeCarried(block: Block, digest: Uint8Array): Promise<void> {
-    this.#pendingBlock = block
-    this.#pendingDigest = digest
-    this.#phase = PBFTPhase.PrePrepared
-
-    const msg: PrePrepareMessage = {
-      type: 'pre-prepare',
-      view: this.#view,
-      sequence: this.#sequence,
-      block,
-      digest,
-      from: this.#identity,
-      signature: await this.#signVote('pre-prepare', this.#view, this.#sequence, digest),
-    }
-    this.#pendingPrePrepare = msg
-    this.#transport.broadcast(msg)
-
-    const prepareSignature = await this.#signVote('prepare', this.#view, this.#sequence, digest)
-    const prepare: PrepareMessage = {
-      type: 'prepare',
-      view: this.#view,
-      sequence: this.#sequence,
-      digest,
-      from: this.#identity,
-      signature: prepareSignature,
-    }
-    this.#transport.broadcast(prepare)
-    await this.#addPrepare(prepare)
-    // No buffered-message replay here: `#doViewChange` (the only caller)
-    // clears `#pendingPrepares`/`#pendingCommits` for the old view before
-    // this runs, and nothing can have been buffered for the new view yet.
   }
 
   // ── Timers ──────────────────────────────────────────────────────────
@@ -1224,17 +1369,34 @@ export class PBFTConsensus {
 
   /** Buffer one authenticated, out-of-order PREPARE or COMMIT, deduped by
    *  sender (same rule as the live `#prepares`/`#commits` maps: a resend
-   *  must not occupy two slots or count twice once replayed). */
+   *  must not occupy two slots or count twice once replayed), and limited to
+   *  `MAX_BUFFERED_SEQUENCES` per sender. */
   #bufferVote<M extends PrepareMessage | CommitMessage>(
     buffer: Map<string, Map<string, M>>,
-    view: bigint,
-    sequence: bigint,
     from: Uint8Array,
     msg: M,
   ): void {
-    const key = this.#bufferKey(view, sequence)
+    const key = this.#bufferKey(msg.view, msg.sequence)
+    const sender = toHex(from)
+    const others = [...buffer].filter(([k, votes]) => k !== key && votes.has(sender))
+    if (others.length >= MAX_BUFFERED_SEQUENCES) return
     if (!buffer.has(key)) buffer.set(key, new Map())
-    buffer.get(key)!.set(toHex(from), msg)
+    buffer.get(key)!.set(sender, msg)
+  }
+
+  /**
+   * Remove and return the votes buffered for (view, sequence), the round now
+   * being entered. Of the rest only the next round's can still be useful.
+   */
+  #takeBuffered(view: bigint, sequence: bigint): { prepares: PrepareMessage[]; commits: CommitMessage[] } {
+    const key = this.#bufferKey(view, sequence)
+    const nextKey = this.#bufferKey(view, sequence + 1n)
+    const take = <M>(buffer: Map<string, Map<string, M>>): M[] => {
+      const votes = [...(buffer.get(key)?.values() ?? [])]
+      for (const k of [...buffer.keys()]) if (k !== nextKey) buffer.delete(k)
+      return votes
+    }
+    return { prepares: take(this.#pendingPrepares), commits: take(this.#pendingCommits) }
   }
 
   /**
@@ -1251,26 +1413,22 @@ export class PBFTConsensus {
    * it once we do reach `Prepared`.
    */
   async #replayBuffered(view: bigint, sequence: bigint): Promise<void> {
-    const key = this.#bufferKey(view, sequence)
-
-    const prepares = this.#pendingPrepares.get(key)
-    this.#pendingPrepares.delete(key)
-    if (prepares) {
-      for (const msg of prepares.values()) {
-        await this.#addPrepare(msg)
-      }
-    }
-
-    const commits = this.#pendingCommits.get(key)
-    this.#pendingCommits.delete(key)
-    if (commits) {
-      for (const msg of commits.values()) {
-        await this.#addCommit(msg)
-      }
-    }
+    const { prepares, commits } = this.#takeBuffered(view, sequence)
+    for (const msg of prepares) await this.#addPrepare(msg)
+    for (const msg of commits) await this.#addCommit(msg)
   }
 
   // ── Helpers ─────────────────────────────────────────────────────────
+
+  /** Whether this node is in `view` and has not asked to leave it. */
+  #votesIn(view: bigint): boolean {
+    return view === this.#view && this.#viewChangeTarget <= view
+  }
+
+  /** The key `#prepares`/`#commits` are bucketed by. */
+  #roundKey(sequence: bigint, digest: Uint8Array): string {
+    return `${sequence}:${toHex(digest)}`
+  }
 
   /** Header bytes the consensus digest is taken over. Shared with
    *  `blockHash`, so the bytes nodes agree on and the bytes that link a block

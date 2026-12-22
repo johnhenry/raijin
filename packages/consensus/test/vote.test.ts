@@ -9,7 +9,7 @@
  */
 
 import { describe, it, expect } from 'vitest'
-import { voteDigest, NO_BLOCK_DIGEST, type VotePhase } from '../src/vote.js'
+import { voteDigest, preparedDigest, NO_BLOCK_DIGEST, type VotePhase } from '../src/vote.js'
 import { ValidatorSet } from '../src/validator-set.js'
 import { makeTestKey } from './helpers.js'
 
@@ -227,5 +227,24 @@ describe('ValidatorSet.epoch', () => {
     const empty = new ValidatorSet()
     const one = new ValidatorSet([k1])
     expect(hex(await empty.epoch())).not.toBe(hex(await one.epoch()))
+  })
+})
+
+describe('preparedDigest', () => {
+  const cert = { view: 3n, sequence: 7n, digest: DIGEST }
+
+  it('is NO_BLOCK_DIGEST exactly when there is no certificate', async () => {
+    expect(await preparedDigest(null)).toEqual(NO_BLOCK_DIGEST)
+    expect(await preparedDigest({ view: 0n, sequence: 0n, digest: NO_BLOCK_DIGEST })).not.toEqual(NO_BLOCK_DIGEST)
+  })
+
+  it('changes with the view, the sequence and the block', async () => {
+    const all = await Promise.all([
+      cert,
+      { ...cert, view: 4n },
+      { ...cert, sequence: 8n },
+      { ...cert, digest: new Uint8Array(32).fill(0x0e) },
+    ].map(preparedDigest))
+    expect(new Set(all.map(hex)).size).toBe(4)
   })
 })
