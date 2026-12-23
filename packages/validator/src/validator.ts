@@ -127,7 +127,9 @@ export interface ValidatorNodeConfig {
  * checkpoint is written, so after a crash the store may be one block AHEAD of
  * the checkpoint (never behind). On start, a checkpoint whose block's
  * `stateRoot` does not match the store is rejected loudly; recover with
- * `syncFrom`/`importSyncState` from a peer rather than guessing.
+ * `syncFrom`/`importSyncState` from a peer rather than guessing. With a
+ * `genesis`, the same holds before the first final block: a checkpoint that
+ * has no block yet is rejected unless the store is still at the genesis state.
  */
 export interface CheckpointStore {
   load(): Promise<Uint8Array | null>
@@ -452,6 +454,18 @@ export class ValidatorNode {
         throw new Error(
           `ValidatorNode: checkpoint (block ${block.header.number}) does not match the state store `
           + `(root ${toHex(storeRoot)}, checkpoint expects ${toHex(block.header.stateRoot)}); `
+          + 'the store and checkpoint diverged (crash between writes, or mismatched storage) -- resync from a peer',
+        )
+      }
+      // A record with no final block yet (votes only) belongs to a store
+      // still at genesis. Without this the node would number from genesis on
+      // a store that already holds block 1 (raijin#75). Legacy mode has no
+      // genesis to compare with.
+      const genesisRoot = this.#genesisBlock?.header.stateRoot
+      if (!block && genesisRoot && !equal(storeRoot, genesisRoot)) {
+        throw new Error(
+          'ValidatorNode: checkpoint (no final block yet) does not match the state store '
+          + `(root ${toHex(storeRoot)}, genesis expects ${toHex(genesisRoot)}); `
           + 'the store and checkpoint diverged (crash between writes, or mismatched storage) -- resync from a peer',
         )
       }
