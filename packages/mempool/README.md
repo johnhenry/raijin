@@ -15,10 +15,9 @@ npm install @johnhenry/raijin-mempool
 
 ## The fee convention — read this first
 
-`defaultFeeExtractor` reads the **first 8 bytes of `tx.data` as a big-endian uint64 fee** (shorter data ⇒ fee `0n`). Two traps hide in that sentence:
+`defaultFeeExtractor` reads **bytes 1 to 8 of `tx.data` as a big-endian uint64 fee**. Byte 0 is left for the transaction type that `@johnhenry/raijin-core`'s `StateMachine` reads. Data shorter than 9 bytes means a fee of `0n`.
 
-1. **It collides with the state machine's convention.** `@johnhenry/raijin-core`'s `StateMachine` treats `tx.data[0]` as the transaction *type*. A `data` layout can't serve both defaults at once — if your transactions carry typed data, supply your own `FeeExtractor` (e.g. `(tx) => tx.value` for tip-style fees).
-2. **The config doc-comment in older builds says the default is `tx.value`. It is not.** The default is the 8-byte data prefix; verify with `defaultFeeExtractor(tx)` if in doubt.
+**The default is not `tx.value`.** If your fee lives somewhere else, supply your own `FeeExtractor` (e.g. `(tx) => tx.value` for tip-style fees).
 
 This pool *is* the one `@johnhenry/raijin-validator` runs. It used to ship a second, simpler class of the same name; it no longer does, and `Mempool` imported from either package is now this implementation — see "Which mempool am I holding?" below.
 
@@ -30,7 +29,7 @@ import { Mempool, defaultFeeExtractor } from '@johnhenry/raijin-mempool'
 const pool = new Mempool({
   verifier: async (tx) => myVerifySignature(tx), // required
   maxSize: 4096,                                 // default 4096
-  feeExtractor: (tx) => tx.value,                // optional — see trap above
+  feeExtractor: (tx) => tx.value,                // optional — see the fee convention above
   gossip: { broadcast: (tx) => channel.send(tx) }, // optional
 })
 
@@ -38,7 +37,7 @@ pool.onDropped((tx, reason) => console.log('dropped:', reason))
 // reasons: 'duplicate' | 'invalid-signature' | 'pool-full' | 'evicted'
 
 await pool.submit(tx)          // true if accepted (also gossiped), false if dropped
-const forBlock = pool.pendingForProposer(100) // top-100 by fee
+const forBlock = pool.pendingForProposer(100) // first 100 in block order
 ```
 
 ## API
@@ -49,9 +48,9 @@ const forBlock = pool.pendingForProposer(100) // top-100 by fee
 
 | Member | Purpose |
 | --- | --- |
-| `submit(tx): Promise<boolean>` | Dedup (sender+nonce) → verify signature → evict-or-reject if full → accept + gossip. |
+| `submit(tx): Promise<boolean>` | Dedup (sender+nonce) → verify signature → dedup again → evict-or-reject if full → accept + gossip. |
 | `remove(tx): boolean` / `removeBatch(txs): number` | Drop by sender+nonce identity (e.g. after block inclusion). |
-| `pending(): Transaction[]` | All transactions, fee-descending, nonce-ascending on ties. |
+| `pending(): Transaction[]` | All transactions: each sender's in nonce order, senders ranked against each other by the fee of their lowest pending nonce. |
 | `pendingForProposer(limit?): Transaction[]` | The same ordering, truncated to `limit`. |
 | `has(tx)` / `hasNonce(sender, nonce)` | Membership checks by sender+nonce. |
 | `hasCapacityFor(tx): boolean` | Cheap backpressure check, no signature verification: `true` while there is room, or when `tx` out-bids the lowest pending fee (so `submit` would evict). Added in 0.1.0 for `ValidatorNode` gossip. |
@@ -60,15 +59,15 @@ const forBlock = pool.pendingForProposer(100) // top-100 by fee
 
 Eviction rule: when the pool is full, an incoming transaction must have a **strictly higher** fee than the current lowest to displace it. Equal fee ⇒ dropped as `'pool-full'`. The displaced transaction is emitted as `'evicted'`.
 
-Identity is sender+nonce, not content: a second transaction from the same sender with the same nonce is a `'duplicate'` even if its fee is higher — there is no replace-by-fee.
+Identity is sender+nonce, not content: a second transaction from the same sender with the same nonce is a `'duplicate'` even if its fee is higher — there is no replace-by-fee. If two are submitted at once, the first to pass verification is accepted.
 
 ### `orderByFee(txs, feeExtractor): Transaction[]`
 
-Pure sorting helper (fee descending, nonce ascending on ties). Returns a new array; usable without a `Mempool`.
+Pure sorting helper. Each sender's transactions stay in nonce order; the sender whose next transaction has the highest fee goes first (ties: lower nonce). A higher fee never moves a transaction ahead of the same sender's earlier nonce. Returns a new array; usable without a `Mempool`.
 
 ### `defaultFeeExtractor(tx): bigint`
 
-The 8-byte big-endian data prefix described above.
+The big-endian uint64 in `tx.data` bytes 1 to 8, as described above.
 
 ### Types
 
@@ -79,7 +78,7 @@ The 8-byte big-endian data prefix described above.
 The intended consumption pattern — take the top of the pool, build, then prune exactly what was included:
 
 ```js
-const txs = pool.pendingForProposer(maxTxPerBlock) // top-N by fee
+const txs = pool.pendingForProposer(maxTxPerBlock) // first N in that order
 const block = await buildBlock(txs)                // your producer
 // …after the block finalizes:
 pool.removeBatch(block.transactions)               // prune by sender+nonce
@@ -98,7 +97,7 @@ import { Mempool } from '@johnhenry/raijin-validator' // as this one
 
 This was not always true, and older documentation says so: `raijin-validator` used to define its own FIFO `Mempool` with no signature verification that threw when full, and `ValidatorNode` used that one. It doesn't exist any more. `ValidatorNode` now constructs *this* pool, with `maxSize: maxMempoolSize` and a verifier built from the node's `identity.verify` — the same `SignatureVerifier` the state machine uses — so a transaction with a bad signature is rejected at `submitTransaction()` rather than becoming a revert receipt one block later.
 
-Fee ordering is therefore active inside a validator by default. The one thing to watch is the fee convention above: `defaultFeeExtractor` reads `tx.data`'s first 8 bytes, which collide with the state machine's type byte, so supply your own `FeeExtractor` if your transactions carry typed data.
+Fee ordering is therefore active inside a validator by default. The one thing to watch is the fee convention above: `defaultFeeExtractor` reads `tx.data` bytes 1 to 8, so supply your own `FeeExtractor` if your transactions use those bytes for something else.
 
 ## Provenance
 

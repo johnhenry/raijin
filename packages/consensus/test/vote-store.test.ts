@@ -313,3 +313,37 @@ describe('a change to the validator set', () => {
     expect(node.votes()).toEqual(['view-change'])
   })
 })
+
+describe('a final block given to a node that is still deciding that height (raijin#76)', () => {
+  for (const [stage, voters] of [['pre-prepared', []], ['prepared', [a, c]]] as const) {
+    it(`drops the ${stage} round`, async () => {
+      const node = await boot(b)
+      await node.receive(await proposal(X))
+      for (const from of voters) await node.receive(await vote(from, 'prepare', X))
+      await node.engine.seedFinalized(X)
+      expect(node.engine.phase).toBe('idle')
+
+      // The quorums for that round arrive late. They must not throw.
+      for (const type of ['prepare', 'commit'] as const) {
+        for (const from of [a, c, d]) await node.receive(await vote(from, type, X))
+      }
+      expect(node.engine.phase).toBe('idle')
+    })
+  }
+
+  it('does not announce a proposal of its own that was still being saved', async () => {
+    let written = () => {}
+    const node = await boot(a, {
+      load: async () => null,
+      save: () => new Promise<void>((resolve) => { written = resolve }),
+    })
+    const proposing = node.engine.propose(X)
+    await settle()
+    expect(node.engine.phase).toBe('pre-prepared')
+    await node.engine.seedFinalized(X)
+    written()
+    await proposing
+    expect(node.sent).toEqual([])
+    expect(node.engine.exportSyncState().prePrepare).toBeNull()
+  })
+})

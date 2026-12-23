@@ -36,7 +36,7 @@ Think of it as the OP Stack, but for browsers.
 
 | I want to... | Start with |
 |---|---|
-| Run a full rollup node — validate blocks, run consensus, manage a mempool | [`raijin-validator`](packages/validator) — the composition root; wires core + consensus + mempool + da together |
+| Run a full rollup node — validate blocks, run consensus, manage a mempool | [`raijin-validator`](packages/validator) — the composition root; wires core + consensus + mempool together |
 | Submit transactions or query state from a client app, browser or Node | [`raijin-sdk`](packages/sdk) — `Wallet`, transaction building, the developer-facing API |
 | Implement PBFT consensus directly, without the rest of the stack | [`raijin-consensus`](packages/consensus) — leader rotation, view changes, vote authentication; see its [Security model](packages/consensus/README.md#what-the-engine-authenticates-and-what-is-still-yours) section before choosing a validator count |
 | Only need hashing, the state machine, blocks, or Merkle roots | [`raijin-core`](packages/core) — zero external dependencies; everything else depends on this one |
@@ -97,9 +97,10 @@ raijin-validator    (composition root)
     |
     +-- raijin-consensus  (PBFT + leader rotation)
     +-- raijin-mempool    (tx ordering)
-    +-- raijin-da         (data availability)
     |
 raijin-core         (state machine, blocks, transactions)
+
+raijin-da           (data availability; uses raijin-core, not wired into the validator)
 ```
 
 All packages are transport-agnostic, storage-agnostic, and identity-agnostic.
@@ -131,9 +132,9 @@ What it provides:
 
 Why it stays unpublished: it reaches into `../../consensus/test/helpers.ts`
 for its mock network/timer (a path that only exists in this repo), and its
-multi-node tests are timing-sensitive by nature — the 27 harness tests are
+multi-node tests are timing-sensitive by nature — the harness tests are
 known to be flaky under load, which is acceptable for internal scenario
-testing but not something to ship. The 230 tests across the six publishable
+testing but not something to ship. The tests in the six publishable
 packages are deterministic; CI's example smoke step is also restricted to
 single-node scenarios for the same reason (see
 [examples/README.md](examples/README.md)).

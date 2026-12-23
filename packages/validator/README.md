@@ -72,7 +72,14 @@ Config: `chainId` (**required**, `bigint`), `identity` (`{ publicKey, sign, veri
 | `start()` / `stop()` | Start/stop consensus and the block-production timer loop. Idempotent. |
 | `submitTransaction(tx): Promise<string>` | Verifies and adds to the mempool; resolves to the tx hash hex (hash of the *signed* encoding). Throws on an invalid signature, a duplicate sender+nonce, or a full pool. |
 | `onBlockFinalized(handler)` | `(block, receipts) => void` after every finalized block. |
-| `latestBlock` | Most recently finalized `Block`, or `null`. |
+| `latestBlock` | Most recently finalized `Block` (or the one adopted by a state sync, or restored from the checkpoint), else `null`. |
+| `ready(): Promise<void>` | Resolves once genesis is applied and any checkpoint is loaded; rejects if either check fails. |
+| `ValidatorNode.create(config): Promise<ValidatorNode>` | Constructs a node and awaits `ready()` (except for a node that still needs `fetchGenesis()`). |
+| `fetchGenesis({ timeoutMs? }): Promise<GenesisConfig>` | Asks peers for the genesis matching `genesisHash` (see [Genesis](#genesis)). |
+| `genesisBlock` / `genesis` | Block 0 and the `GenesisConfig` in use, or `null`. |
+| `checkpointError` | The most recent `checkpoint.save` failure, if any (see [Persistence and restarts](#persistence-and-restarts)). |
+| `exportSyncState(): Promise<ValidatorSyncState>` | State, last finalized block and consensus round, for a peer that is behind. Needs a `SyncableStateStore`. |
+| `importSyncState(state): Promise<void>` / `syncFrom(peer): Promise<void>` | Adopt a peer's exported state (call `start()` first). `syncFrom` is export plus import for a peer in the same process. |
 | `running` | Boolean. |
 | `consensus` / `mempool` / `stateMachine` / `blockProducer` | The wired sub-components, exposed for advanced use (e.g. `node.stateMachine.getAccount(addr)`). |
 

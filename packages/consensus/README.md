@@ -170,7 +170,7 @@ voteDigest({ phase, chainId, epoch, view, sequence, digest }): Promise<Uint8Arra
 
 It takes one object rather than positional arguments deliberately: four of the six fields are bigints or byte strings of the same shape, and a transposed pair would silently sign a valid-looking signature over the wrong scope.
 
-If your transport serializes to JSON, remember consensus messages carry `bigint`s and `Uint8Array`s — you need a replacer/reviver pair (see `test/helpers.ts` in the repo for a working one).
+Consensus messages carry `bigint`s and `Uint8Array`s, so they cannot be JSON'd as they are. Use `codecTransport` (above) rather than writing a replacer/reviver pair.
 
 ## Provenance
 
