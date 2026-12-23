@@ -11,9 +11,11 @@ import {
   equal,
   blockHash,
   encodeMessage,
+  decodeMessage,
+  type Block,
   type GenesisConfig,
 } from '@johnhenry/raijin-core'
-import { kvCheckpointStore } from '@johnhenry/raijin-validator'
+import { kvCheckpointStore, type CheckpointStore } from '@johnhenry/raijin-validator'
 import { PartitionableNetwork } from '../src/network/partitionable-network.js'
 import { RaijinTestNode } from '../src/nodes/raijin-test-node.js'
 import { MockTimer, mockSign, mockVerifier, makeTestKey } from '../src/index.js'
@@ -22,7 +24,13 @@ const key = makeTestKey(1)
 const funded = makeTestKey(50)
 const genesis: GenesisConfig = { chainId: 1n, validators: [key], accounts: [{ address: funded, balance: 1000n }] }
 
-function boot(disk: MemoryKVBackend, cpDisk: MemoryKVBackend, store: PersistentStateStore, withGenesis = true) {
+function boot(
+  disk: MemoryKVBackend,
+  cpDisk: MemoryKVBackend,
+  store: PersistentStateStore,
+  withGenesis = true,
+  checkpoint: CheckpointStore = kvCheckpointStore(cpDisk),
+) {
   const net = new PartitionableNetwork()
   return new RaijinTestNode({
     id: 'solo',
@@ -34,7 +42,7 @@ function boot(disk: MemoryKVBackend, cpDisk: MemoryKVBackend, store: PersistentS
     validators: [key],
     genesis: withGenesis ? genesis : undefined,
     store,
-    checkpoint: kvCheckpointStore(cpDisk),
+    checkpoint,
   })
 }
 
@@ -118,6 +126,33 @@ describe('validator persistence', () => {
     const other = new MemoryKVBackend()
     const mismatched = boot(other, cpDisk, await PersistentStateStore.open(other))
     await expect(mismatched.node.ready()).rejects.toThrow(/checkpoint/)
+  })
+
+  it('refuses a store that is ahead of a checkpoint with no final block (crash while block 1 was being saved, #75)', async () => {
+    const disk = new MemoryKVBackend()
+    const cpDisk = new MemoryKVBackend()
+    // Keep every record the node writes, to restart from the one before block 1's.
+    const inner = kvCheckpointStore(cpDisk)
+    const written: Uint8Array[] = []
+    const recording: CheckpointStore = {
+      load: () => inner.load(),
+      save: async (record) => { written.push(record); await inner.save(record) },
+    }
+    const first = boot(disk, cpDisk, await PersistentStateStore.open(disk), true, recording)
+    await first.node.ready(); first.start(); await Promise.resolve()
+    await mine(first, 0n)
+    first.stop()
+    expect(first.latestBlock!.header.number).toBe(1n)
+
+    // The last record written while there was still no final block: votes only.
+    const beforeBlock1 = written.findLast((r) => decodeMessage<{ latestBlock: Block | null }>(r).latestBlock === null)
+    expect(beforeBlock1).toBeDefined()
+    const crashedCp = new MemoryKVBackend()
+    await kvCheckpointStore(crashedCp).save(beforeBlock1!)
+
+    // Store holds block 1, checkpoint does not.
+    const second = boot(disk, crashedCp, await PersistentStateStore.open(disk))
+    await expect(second.node.ready()).rejects.toThrow(/checkpoint .*does not match the state store/)
   })
 
   it('works without genesis (legacy mode) too', async () => {
