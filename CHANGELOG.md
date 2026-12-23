@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+From consensus 0.3.0 on, Changesets writes the per-release notes to
+[`packages/consensus/CHANGELOG.md`](packages/consensus/CHANGELOG.md) and
+[`packages/validator/CHANGELOG.md`](packages/validator/CHANGELOG.md); packages released later get their own the same way.
+
+## Consensus and validator 0.3.0 (2026-12-22)
 
 - **`@johnhenry/raijin-consensus`: honest validators could finalize two blocks at one height after a
   view change (#68).** VIEW-CHANGE now carries the sender's prepared certificate, the new leader must
