@@ -504,7 +504,8 @@ export class PBFTConsensus {
     // Broadcast PRE-PREPARE, signed so that acceptance does not rest on the
     // transport's `from` alone.
     const signature = await this.#signVote('pre-prepare', view, sequence, digest)
-    if (!this.#votesIn(view)) return
+    // The round may be over by now: a view change, or `seedFinalized`.
+    if (!this.#votesIn(view) || this.#pendingBlock !== block) return
     const msg: PrePrepareMessage = {
       type: 'pre-prepare',
       view,
@@ -612,7 +613,8 @@ export class PBFTConsensus {
    * e.g. if this is called with a stale snapshot after this node has
    * already finalized further on its own.
    *
-   * A pending change to the validator set takes effect here as well.
+   * A pending change to the validator set takes effect here as well, and a
+   * round still deciding that height or an earlier one is dropped (raijin#76).
    */
   async seedFinalized(block: Block): Promise<void> {
     // Block 0 (genesis) is the one case where `number === lastFinalized`
@@ -623,6 +625,15 @@ export class PBFTConsensus {
     if (block.header.number === this.#lastFinalizedNumber && block.header.number !== 0n) return
     this.#lastFinalizedNumber = block.header.number
     this.#lastFinalizedDigest = null
+    if (this.#pendingBlock && this.#phase !== PBFTPhase.Committed
+      && this.#pendingBlock.header.number <= block.header.number) {
+      this.#phase = PBFTPhase.Idle
+      this.#pendingBlock = null
+      this.#pendingDigest = null
+      this.#pendingPrePrepare = null
+      this.#prepares.clear()
+      this.#commits.clear()
+    }
     this.#adoptValidators()
     this.#lastFinalizedHash = await blockHash(block)
   }
