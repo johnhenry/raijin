@@ -51,6 +51,13 @@ export class Mempool {
       return false
     }
 
+    // Another submit for this sender+nonce may have been accepted while we
+    // were verifying. Nothing from here to the insert below may await.
+    if (this.#txs.has(key)) {
+      this.#emitDropped(tx, 'duplicate')
+      return false
+    }
+
     // If at capacity, check if this tx has higher fee than the lowest
     if (this.#txs.size >= this.#maxSize) {
       const evicted = this.#evictLowest(tx)

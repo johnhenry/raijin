@@ -96,6 +96,34 @@ describe('Mempool', () => {
     })
   })
 
+  describe('concurrent submit', () => {
+    it('accepts only one of two transactions for one sender+nonce', async () => {
+      const release: (() => void)[] = []
+      const gossiped: Transaction[] = []
+      const pool = new Mempool({
+        verifier: () => new Promise<boolean>((resolve) => release.push(() => resolve(true))),
+        gossip: { broadcast: (tx) => { gossiped.push(tx) } },
+      })
+      const accepted: Transaction[] = []
+      const dropped: [Transaction, string][] = []
+      pool.onAccepted((tx) => accepted.push(tx))
+      pool.onDropped((tx, reason) => dropped.push([tx, reason]))
+
+      const first = makeTx({ sender: 1, nonce: 0n, fee: 100n })
+      const second = makeTx({ sender: 1, nonce: 0n, fee: 1n })
+      const results = [pool.submit(first), pool.submit(second)]
+      release[0]()
+      await results[0]
+      release[1]()
+
+      expect(await Promise.all(results)).toEqual([true, false])
+      expect(pool.pending()).toEqual([first])
+      expect(accepted).toEqual([first])
+      expect(gossiped).toEqual([first])
+      expect(dropped).toEqual([[second, 'duplicate']])
+    })
+  })
+
   describe('remove', () => {
     it('removes an existing transaction', async () => {
       const tx = makeTx({ sender: 1, nonce: 0n })
