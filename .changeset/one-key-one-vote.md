@@ -3,4 +3,7 @@
 ---
 
 - An engine whose `identity` is not in the validator set (for example a removed validator) no longer counts its own votes. Before, one validator vote fewer than a quorum was enough for it to finalize a block or enter a view locally. It now sends no votes and follows the others.
-- Only the highest `view-change` of each validator is kept. Before, one validator could fill the others' memory with signed requests for ever more views.
+- The engine keeps a fixed number of messages per validator, however many it signs: its highest `view-change`, one `prepare` and one `commit` for the round being decided, and one early proposal. Before, a single validator could make the others' memory grow without limit. While a block is being decided, votes for any other block are ignored; they never counted toward it.
+- When the validator set changes, votes collected under the old set are dropped in `seedFinalized` too.
+
+No wire or API change: old and new validators can share a network.
