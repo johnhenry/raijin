@@ -215,6 +215,29 @@ describe('recovering a halted chain (raijin#78)', () => {
     expect(await chain.tip('b')).toBe(block2)
   })
 
+  it('finds that block only once every node has stopped, if its votes were still on the way', async () => {
+    const chain = await running()
+    chain.kill('c')
+    // What d sends takes a while, and its COMMIT is lost.
+    for (const to of ['a', 'b'] as const) chain.network.addDelay(keyOf('d'), keyOf(to), 5_000)
+    chain.lost = (from, msg) => from === 'd' && msg.type === 'commit'
+    await chain.propose(['a', 'b', 'd'])
+    expect(chain.heights(['a', 'b', 'd'])).toEqual([1n, 1n, 1n])
+    expect([chain.preparedAt('a', 2n), chain.preparedAt('b', 2n)]).toEqual([null, null]) // too early to look
+
+    chain.network.advanceTime(5_000)
+    await chain.settle()
+    expect(chain.heights(['a', 'b', 'd'])).toEqual([1n, 1n, 2n])
+    for (const id of ['a', 'b', 'd'] as const) chain.nodes.get(id)!.stop()
+    const prepared = chain.preparedAt('a', 2n)!
+    chain.kill('d')
+    await restart(chain, REMOVED)
+    await chain.nodes.get('a')!.node.consensus.propose(decodeMessage<Block>(encodeMessage(prepared)))
+    await chain.settle()
+    expect(await chain.tip('a')).toBe(await chain.tip('d'))
+    expect(await chain.tip('b')).toBe(await chain.tip('d'))
+  })
+
   it('needs the option before validators may differ from the genesis', async () => {
     const node = (over: object) => new ValidatorNode({
       chainId: 1n,
@@ -227,6 +250,8 @@ describe('recovering a halted chain (raijin#78)', () => {
       ...over,
     })
     expect(() => node({})).toThrow(/disagrees with `genesis.validators`/)
+    // null, as from a JSON config, is no option either
+    expect(() => node({ unsafeDiscardVotesAtHeight: null })).toThrow(/disagrees with `genesis.validators`/)
     const replaced = node({ unsafeDiscardVotesAtHeight: 2n })
     await replaced.ready()
     expect(replaced.genesis!.validators.length).toBe(4)

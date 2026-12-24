@@ -331,7 +331,7 @@ export class ValidatorNode {
         )
       }
       const replaced = validators.length > 0 && !sameKeys(validators, genesis.validators)
-      if (replaced && config.unsafeDiscardVotesAtHeight === undefined) {
+      if (replaced && (config.unsafeDiscardVotesAtHeight ?? null) === null) {
         throw new Error('ValidatorNode: `validators` disagrees with `genesis.validators` — set only one, or make them identical')
       }
       this.#genesis = genesis

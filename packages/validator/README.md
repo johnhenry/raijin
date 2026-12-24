@@ -165,8 +165,9 @@ The chain goes on as long as no more than `f` validators are missing (1 of 4, 2 
 
 All remaining operators have to do this together:
 
-1. **Bring the remaining nodes to one height.** Compare `latestBlock` on all of them, and `syncFrom` the highest on the others. If any node, also one that is being removed, has a later final block, that one counts. `n` is its number plus 1.
-2. **Look for a block that may be final elsewhere.** On every remaining node, read `node.consensus.exportSyncState().prepared` (`encodeMessage` and `decodeMessage` are in `@johnhenry/raijin-core`, `save` is yours):
+1. **Bring the remaining nodes to one height.** Compare `latestBlock` on all of them, and `syncFrom` the highest on the others. If any node, also one that is being removed, has a later final block, that one counts.
+2. **Stop every node**, also the removed ones that still run, with `node.stop()`, but keep the remaining processes: step 3 reads from them. Make sure the removed validators do not start again: one that comes back with its old set cannot join, but it can still show others a different block. When all have stopped, compare `latestBlock` once more, since a late message may have finalized a block in between, and `syncFrom` again if they differ. `n` is the number of that block plus 1. Back up the checkpoints.
+3. **Look for a block that may be final elsewhere.** Do this only now: while a node runs, it can still help to finalize a block that it did not show before. On every remaining node, read `node.consensus.exportSyncState().prepared` (`encodeMessage` and `decodeMessage` are in `@johnhenry/raijin-core`, `save` is yours):
 
    ```ts
    const { prepared } = node.consensus.exportSyncState()
@@ -175,9 +176,8 @@ All remaining operators have to do this together:
 
    - Set on none: no removed validator has finalized block `n`.
    - Set on at least one: it may be final. Keep the block with the highest `prepared.view`; it has to be proposed again in step 5.
-3. **Stop every node.** Make sure the removed validators do not start again either: one that comes back with its old set cannot join, but it can still show others a different block `n`. Back up the checkpoints.
 4. **Restart the nodes** with the same new `validators`, in the same order, and with `unsafeDiscardVotesAtHeight: n`. Start the first validator in the list last, because it leads view 0. After `ready()`, `node.consensus.votesDiscarded` must be `true` on each. If not, stop: `n` or `validators` is wrong, or the node had recorded no vote.
-5. **If step 2 found a block**, propose it on the first validator right after it starts, before anything else can be:
+5. **If step 3 found a block**, propose it on the first validator right after it starts, before anything else can be:
 
    ```ts
    node.start()
@@ -185,7 +185,7 @@ All remaining operators have to do this together:
    ```
 
    It then becomes final as the same block, with the same hash. Submit no transactions before that: without any, no node proposes a block of its own. If the view changes first, propose the block again on the node where `node.consensus.isLeader` is now true. Any other block `n` may be a fork.
-6. **When block `n` is final, remove the option.** It does nothing at any other height, and it does not drop votes made under the new set, so forgetting it, or restarting in between, does no harm.
+6. **When block `n` is final on every node, remove the option.** A node that was restarted in between and stays behind needs a `syncFrom`. The option does nothing at any other height, and it does not drop votes made under the new set, so forgetting it, or restarting in between, does no harm.
 
 With a `genesis`, set `validators` as well as `genesis`. The option allows the two to differ, and the genesis hash stays the same. In that case **keep both settings for good** instead of step 6: without the option such a node refuses to start, and with only `genesis` it would go back to the old validators.
 
