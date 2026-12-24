@@ -328,6 +328,19 @@ describe('an engine whose identity is not in the validator set', () => {
     expect(node.final.length).toBe(1) // also with the COMMIT first
   })
 
+  it('counts a quorum it already holds when the proposal arrives', async () => {
+    // Synced from a leader that has claimed round 1 but not sent the proposal yet.
+    const node = boot(e)
+    await node.engine.importSyncState({ ...boot(a).engine.exportSyncState(), sequence: 1n })
+    for (const type of ['commit', 'prepare'] as const) {
+      for (const from of [a, b, c]) await node.receive(await vote(from, type))
+    }
+    expect(node.final).toEqual([])
+    await node.receive(await proposal())
+    expect(node.final.length).toBe(1)
+    expect(node.types()).toEqual([])
+  })
+
   it('does not ask for views, and follows a quorum that does', async () => {
     const node = boot(e)
     node.timer.advance(10_000)

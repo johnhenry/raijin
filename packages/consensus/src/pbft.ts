@@ -893,6 +893,9 @@ export class PBFTConsensus {
       const signature = await this.#signVote('prepare', msg.view, msg.sequence, digest)
       if (!(await this.#remember())) return
       if (!(await this.#sendPrepare(msg.view, msg.sequence, digest, signature))) return
+    } else if (this.#votesFor(this.#prepares, digest).length >= this.#validators.quorumSize()) {
+      // No PREPARE of our own to count, but there may be a quorum already.
+      await this.#onPrepared(msg)
     }
 
     // Now that we know (view, sequence), replay any PREPARE/COMMIT that
@@ -1239,13 +1242,13 @@ export class PBFTConsensus {
 
   /** Whether a vote is for the very block this node is deciding on. A quorum
    *  for some other block says nothing about ours. */
-  #isForPending(vote: PrepareMessage | CommitMessage): boolean {
+  #isForPending(vote: PrePrepareMessage | PrepareMessage | CommitMessage): boolean {
     return vote.sequence === this.#sequence
       && this.#pendingDigest !== null
       && equal(vote.digest, this.#pendingDigest)
   }
 
-  async #onPrepared(vote: PrepareMessage): Promise<void> {
+  async #onPrepared(vote: PrepareMessage | PrePrepareMessage): Promise<void> {
     if (this.#phase !== PBFTPhase.PrePrepared || !this.#pendingBlock) return
     if (!this.#isForPending(vote) || !this.#votesIn(vote.view)) return
     this.#phase = PBFTPhase.Prepared
@@ -1283,7 +1286,7 @@ export class PBFTConsensus {
     }
   }
 
-  async #onCommitted(vote: PrepareMessage | CommitMessage): Promise<void> {
+  async #onCommitted(vote: PrePrepareMessage | PrepareMessage | CommitMessage): Promise<void> {
     if (this.#phase !== PBFTPhase.Prepared) return
     if (!this.#pendingBlock || !this.#isForPending(vote)) return
     this.#phase = PBFTPhase.Committed
