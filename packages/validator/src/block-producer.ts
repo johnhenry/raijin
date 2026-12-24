@@ -17,6 +17,8 @@ export interface BlockProducerConfig {
   mempool: Mempool
   /** Maximum transactions per block. Default: 100. */
   maxTxPerBlock?: number
+  /** Asked before each block; while it returns false none is produced. Default: always. */
+  canPropose?: () => boolean
 }
 
 export class BlockProducer {
@@ -24,6 +26,7 @@ export class BlockProducer {
   #consensus: PBFTConsensus
   #mempool: Mempool
   #maxTxPerBlock: number
+  #canPropose: () => boolean
   #nextBlockNumber = 1n
   #parentHash: Uint8Array = new Uint8Array(32)
 
@@ -32,11 +35,12 @@ export class BlockProducer {
     this.#consensus = config.consensus
     this.#mempool = config.mempool
     this.#maxTxPerBlock = config.maxTxPerBlock ?? 100
+    this.#canPropose = config.canPropose ?? (() => true)
   }
 
   /** Build a block from pending mempool transactions and propose it. */
   async produceBlock(): Promise<Block | null> {
-    if (!this.#consensus.isLeader) return null
+    if (!this.#canPropose() || !this.#consensus.isLeader) return null
 
     const txs = this.#mempool.pendingForProposer(this.#maxTxPerBlock)
     if (txs.length === 0) return null

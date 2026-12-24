@@ -125,11 +125,11 @@ export interface ValidatorNodeConfig {
  *
  * Crash ordering: a block's transactions reach the state store before the
  * checkpoint is written, so after a crash the store may be one block AHEAD of
- * the checkpoint (never behind). On start, a checkpoint whose block's
- * `stateRoot` does not match the store is rejected loudly; recover with
- * `syncFrom`/`importSyncState` from a peer rather than guessing. With a
- * `genesis`, the same holds before the first final block: a checkpoint that
- * has no block yet is rejected unless the store is still at the genesis state.
+ * the checkpoint (never behind). On start, a node whose checkpoint block's
+ * `stateRoot` does not match the store keeps its votes but takes no part in
+ * consensus until it has synced from a peer (see `ValidatorNode.needsSync`).
+ * With a `genesis`, the same holds before the first final block: a checkpoint
+ * that has no block yet needs a store still at the genesis state.
  */
 export interface CheckpointStore {
   load(): Promise<Uint8Array | null>
@@ -241,6 +241,8 @@ export class ValidatorNode {
   #votes: Uint8Array | null = null
   /** The last checkpoint write; they go one at a time, in order. */
   #savingCheckpoint: Promise<unknown> = Promise.resolve()
+  /** Why the node may not vote or propose yet, or null (see `needsSync`). */
+  #needsSync: string | null = null
 
   // Genesis
   #genesis: GenesisConfig | null = null
@@ -384,7 +386,10 @@ export class ValidatorNode {
       verify: identity.verify,
       voteStore: this.#config.checkpoint && {
         load: async () => this.#votes,
-        save: (votes) => {
+        save: async (votes) => {
+          // A vote that is not saved is not sent. This covers callers that
+          // drive `consensus` directly; the node itself does not start it.
+          if (this.#needsSync) throw new Error(this.#needsSync)
           this.#votes = votes
           return this.#saveCheckpoint()
         },
@@ -397,6 +402,7 @@ export class ValidatorNode {
       consensus: this.#consensus,
       mempool: this.#mempool,
       maxTxPerBlock,
+      canPropose: () => this.#needsSync === null,
     })
 
     // Wire: when a block is finalized, remove included txs from mempool
@@ -437,8 +443,8 @@ export class ValidatorNode {
 
   /**
    * Resume from the persisted chain tip, if a `checkpoint` store is
-   * configured and holds one. Refuses a checkpoint that disagrees with the
-   * state store (see `CheckpointStore`).
+   * configured and holds one. If it disagrees with the state store, the votes
+   * in it are kept but the node has to sync first (see `needsSync`).
    */
   async #restoreCheckpoint(): Promise<void> {
     const cp = this.#config.checkpoint
@@ -450,24 +456,16 @@ export class ValidatorNode {
       this.#votes = rec.votes ?? null
       const block = rec.latestBlock
       const storeRoot = await this.#store.root()
-      if (block && !equal(storeRoot, block.header.stateRoot)) {
-        throw new Error(
-          `ValidatorNode: checkpoint (block ${block.header.number}) does not match the state store `
-          + `(root ${toHex(storeRoot)}, checkpoint expects ${toHex(block.header.stateRoot)}); `
-          + 'the store and checkpoint diverged (crash between writes, or mismatched storage) -- resync from a peer',
-        )
-      }
       // A record with no final block yet (votes only) belongs to a store
-      // still at genesis. Without this the node would number from genesis on
-      // a store that already holds block 1 (raijin#75). Legacy mode has no
-      // genesis to compare with.
-      const genesisRoot = this.#genesisBlock?.header.stateRoot
-      if (!block && genesisRoot && !equal(storeRoot, genesisRoot)) {
-        throw new Error(
-          'ValidatorNode: checkpoint (no final block yet) does not match the state store '
-          + `(root ${toHex(storeRoot)}, genesis expects ${toHex(genesisRoot)}); `
-          + 'the store and checkpoint diverged (crash between writes, or mismatched storage) -- resync from a peer',
-        )
+      // still at genesis. Legacy mode has no genesis to compare with.
+      const expected = block?.header.stateRoot ?? this.#genesisBlock?.header.stateRoot
+      if (expected && !equal(storeRoot, expected)) {
+        const mismatch =
+          `ValidatorNode: checkpoint (${block ? `block ${block.header.number}` : 'no final block yet'}) `
+          + `does not match the state store (root ${toHex(storeRoot)}, expected ${toHex(expected)}); `
+          + 'the store and checkpoint diverged (crash between writes, or mismatched storage) -- resync from a peer'
+        if (!isSyncable(this.#store)) throw new Error(mismatch) // no way to recover in place
+        this.#needsSync = mismatch
       }
       if (block) {
         this.#latestBlock = block
@@ -477,6 +475,33 @@ export class ValidatorNode {
     }
     await this.#need(this.#consensus).restore()
     this.#genesisApplied = true
+  }
+
+  /**
+   * Whether `state` can end `needsSync`; throws if not, before anything is
+   * changed. Its height may equal the checkpoint's: the store then goes back
+   * to that block, and the votes this node kept bind it for the next one.
+   */
+  async #assertEndsNeedsSync(state: ValidatorSyncState): Promise<void> {
+    const fail = (why: string) => {
+      throw new Error(`ValidatorNode.importSyncState: ${why}; this node still needs a sync`)
+    }
+    const block = state.latestBlock
+    const own = this.#latestBlock
+    if (own) {
+      if (!block || block.header.number < own.header.number) {
+        return fail(`the peer is behind this node's checkpoint (block ${own.header.number})`)
+      }
+      if (block.header.number === own.header.number && !equal(await blockHash(block), await blockHash(own))) {
+        return fail(`the peer has a different block ${own.header.number}`)
+      }
+    }
+    const imported = new InMemoryStateStore()
+    imported.importData(state.storeData)
+    const expected = block?.header.stateRoot ?? this.#genesisBlock?.header.stateRoot
+    if (!expected || !equal(await imported.root(), expected)) {
+      return fail("the peer's state does not match its latest block")
+    }
   }
 
   /** Write the chain tip and the votes as one record. Rejects if that fails. */
@@ -558,6 +583,7 @@ export class ValidatorNode {
       case 'genesis-response':
         return this.#onGenesisResponse(msg.genesis).catch(() => {})
       default:
+        if (this.#needsSync) return // the store is not at the block this would build on
         return this.#consensusHandler?.(from, msg) as void | Promise<void>
     }
   }
@@ -644,15 +670,17 @@ export class ValidatorNode {
   /** Start the validator node. */
   start(): void {
     if (this.#running) return
-    const consensus = this.#need(this.#consensus)
+    this.#need(this.#consensus)
     this.#running = true
-    const begin = () => {
-      if (!this.#running) return
-      consensus.start()
-      this.#scheduleBlockProduction()
-    }
-    if (this.#genesisApplied) begin()
-    else this.#ready.then(begin, () => { this.#running = false }) // genesis mismatch: never starts
+    if (this.#genesisApplied) this.#begin()
+    else this.#ready.then(() => this.#begin(), () => { this.#running = false }) // genesis mismatch: never starts
+  }
+
+  /** Join consensus. A node that needs a sync does so from `importSyncState`. */
+  #begin(): void {
+    if (!this.#running || this.#needsSync) return
+    this.#need(this.#consensus).start()
+    this.#scheduleBlockProduction()
   }
 
   /** Stop the validator node. */
@@ -698,6 +726,22 @@ export class ValidatorNode {
    *  regardless, but this node sends no vote it could not save first. */
   get checkpointError(): unknown {
     return this.#checkpointError
+  }
+
+  /**
+   * True if this node's checkpoint and state store disagreed when it started,
+   * typically because it crashed between the two writes. It keeps the votes in
+   * its checkpoint, but does not vote or propose (even when `running`) until
+   * `importSyncState`/`syncFrom` has brought the two level again. Settled once
+   * `ready()` has resolved; `needsSyncReason` says what did not match.
+   */
+  get needsSync(): boolean {
+    return this.#needsSync !== null
+  }
+
+  /** What did not match, while `needsSync` is true; else null. */
+  get needsSyncReason(): string | null {
+    return this.#needsSync
   }
 
   /** Whether the node is running. */
@@ -752,6 +796,8 @@ export class ValidatorNode {
         + '(see SyncableStateStore) — state sync is unavailable for this backend',
       )
     }
+    // The store is not at `latestBlock`, so together they would mislead a peer.
+    if (this.#needsSync) throw new Error(this.#needsSync)
     await this.#need(this.#consensus).whenIdle()
     return {
       storeData: this.#store.exportData(),
@@ -771,6 +817,10 @@ export class ValidatorNode {
    * digest commits to a stateRoot/receiptRoot, this node's own state is
    * already positioned to compute the same values were it to finalize the
    * round itself.
+   *
+   * If this node `needsSync`, it joins consensus here (when `running`). It
+   * then refuses, changing nothing, a peer that is behind its checkpoint or
+   * whose state does not match its latest block.
    */
   async importSyncState(state: ValidatorSyncState): Promise<void> {
     await this.#ready
@@ -780,6 +830,7 @@ export class ValidatorNode {
         + '(see SyncableStateStore) — state sync is unavailable for this backend',
       )
     }
+    if (this.#needsSync) await this.#assertEndsNeedsSync(state)
     this.#store.importData(state.storeData)
     // A durable store writes imported data in the background; make it durable
     // before adopting the rest of the state.
@@ -787,6 +838,10 @@ export class ValidatorNode {
 
     if (state.latestBlock) {
       this.#latestBlock = state.latestBlock
+      // Right away: a crash before this leaves the store ahead (raijin#75).
+      if (this.#config.checkpoint) {
+        await this.#saveCheckpoint().catch(() => {}) // see `checkpointError`
+      }
       // The synced state already reflects this block's transactions having
       // been applied — leaving them in the mempool would let this node
       // (once it's caught up enough to lead) try to re-include a
@@ -822,6 +877,10 @@ export class ValidatorNode {
       this.#mempool.pruneBelowNonce(senderBytes, account.nonce)
     }
 
+    if (this.#needsSync) {
+      this.#needsSync = null
+      this.#begin() // before adopting the round, which needs a running engine
+    }
     await this.#need(this.#consensus).importSyncState(state.consensus)
   }
 
