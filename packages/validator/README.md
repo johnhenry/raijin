@@ -73,12 +73,13 @@ Config: `chainId` (**required**, `bigint`), `identity` (`{ publicKey, sign, veri
 | `submitTransaction(tx): Promise<string>` | Verifies and adds to the mempool; resolves to the tx hash hex (hash of the *signed* encoding). Throws on an invalid signature, a duplicate sender+nonce, or a full pool. |
 | `onBlockFinalized(handler)` | `(block, receipts) => void` after every finalized block. |
 | `latestBlock` | Most recently finalized `Block` (or the one adopted by a state sync, or restored from the checkpoint), else `null`. |
-| `ready(): Promise<void>` | Resolves once genesis is applied and any checkpoint is loaded; rejects if either check fails. |
+| `ready(): Promise<void>` | Resolves once genesis is applied and any checkpoint is loaded; rejects if the genesis check fails. A checkpoint that does not match the store sets `needsSync` instead. |
 | `ValidatorNode.create(config): Promise<ValidatorNode>` | Constructs a node and awaits `ready()` (except for a node that still needs `fetchGenesis()`). |
 | `fetchGenesis({ timeoutMs? }): Promise<GenesisConfig>` | Asks peers for the genesis matching `genesisHash` (see [Genesis](#genesis)). |
 | `genesisBlock` / `genesis` | Block 0 and the `GenesisConfig` in use, or `null`. |
 | `checkpointError` | The most recent `checkpoint.save` failure, if any (see [Persistence and restarts](#persistence-and-restarts)). |
-| `exportSyncState(): Promise<ValidatorSyncState>` | State, last finalized block and consensus round, for a peer that is behind. Needs a `SyncableStateStore`. |
+| `needsSync` / `needsSyncReason` | `true` while the node may not vote or propose because its checkpoint and store disagreed at start, and why (see [Persistence and restarts](#persistence-and-restarts)). |
+| `exportSyncState(): Promise<ValidatorSyncState>` | State, last finalized block and consensus round, for a peer that is behind. Needs a `SyncableStateStore`. Rejects while `needsSync`. |
 | `importSyncState(state): Promise<void>` / `syncFrom(peer): Promise<void>` | Adopt a peer's exported state (call `start()` first). `syncFrom` is export plus import for a peer in the same process. |
 | `running` | Boolean. |
 | `consensus` / `mempool` / `stateMachine` / `blockProducer` | The wired sub-components, exposed for advanced use (e.g. `node.stateMachine.getAccount(addr)`). |
@@ -103,9 +104,9 @@ A node can also be started with **only** `genesisHash` (no `genesis`, no `valida
 
 ### `BlockProducer` / `BlockProducerConfig`
 
-Config: `proposer` (pubkey), `consensus`, `mempool`, optional `maxTxPerBlock` (default 100).
+Config: `proposer` (pubkey), `consensus`, `mempool`, optional `maxTxPerBlock` (default 100) and `canPropose` (`() => boolean`, default always).
 
-- `produceBlock(): Promise<Block | null>` — returns `null` when not leader or mempool empty; otherwise builds a block (Merkle `txRoot` over signed-tx hashes) and calls `consensus.propose()`.
+- `produceBlock(): Promise<Block | null>` — returns `null` when not leader, mempool empty, or `canPropose` returns `false`; otherwise builds a block (Merkle `txRoot` over signed-tx hashes) and calls `consensus.propose()`.
 - `advance(block): Promise<void>` — called after finalization to bump `nextBlockNumber` and set the next `parentHash` to `await blockHash(block)`. **Async** — it hashes the parent header, so callers must `await` it.
 - `nextBlockNumber: bigint` — getter.
 
@@ -135,11 +136,22 @@ const checkpoint = kvCheckpointStore(new IndexedDbKVBackend({ name: 'chain-check
 const node = await ValidatorNode.create({ ..., store, checkpoint })
 ```
 
-- On every finalized block, and before every vote, the node saves `{ latestBlock, view, votes }` (wire-codec encoded): usually three writes per block. `save` must not resolve until the record would survive a crash. Records without `votes`, from 0.3.0 and earlier, still load. On start (during `ready()`) it loads it, checks the block's `stateRoot` equals the store's root, and resumes block numbering, parent-hash linkage and consensus's chain tip from it.
+- On every finalized block, and before every vote, the node saves `{ latestBlock, view, votes }` (wire-codec encoded): usually three writes per block. `save` must not resolve until the record would survive a crash. Records without `votes`, from 0.3.0 and earlier, still load. On start (during `ready()`) it loads it, checks that the block's `stateRoot` equals the store's root, and resumes block numbering, parent-hash linkage and consensus's chain tip from it.
 - Use a **separate** storage location from the state store; a shared key space would put the record inside the state root.
-- Ordering: transactions reach the state store before the checkpoint is written, so after a crash the store can be one block ahead of the checkpoint. A mismatch makes `ready()` reject with a clear error rather than guess (with a `genesis`, also before the first final block: a checkpoint that has no block yet needs a store still at the genesis state); recover with `syncFrom`/`importSyncState` from a peer. That means giving up the checkpoint, and the votes in it, so treat such a validator as faulty until the block it was voting on is final. A failed `save` does not halt finalization, but a vote that could not be saved is not sent; see `node.checkpointError`.
+- Ordering: transactions reach the state store before the checkpoint is written, so after a crash the store can be one block ahead of the checkpoint. The node then keeps the votes in the checkpoint and starts with `needsSync` true: `ready()` resolves, but it does not vote, propose or export its state, even when `running`, until a sync has made the two agree again. **Check `needsSync` after `ready()`** and do not delete the checkpoint, because the votes in it are what keeps this validator from counting as faulty:
+
+  ```ts
+  node.start()
+  await node.ready()
+  if (node.needsSync) await node.importSyncState(stateFromAPeer) // or syncFrom(peer)
+  ```
+
+  The peer has to be at the checkpoint's block or later, and its state has to match its own latest block; otherwise the import rejects, changes nothing, and can be tried again with another peer. A chain with a single validator has no peer to sync from.
+- With a `genesis` the same check covers a checkpoint that has no final block yet, which needs a store still at the genesis state. Without a `genesis` there is nothing to compare with, so a crash while block 1 was being saved goes unnoticed.
+- `ready()` still rejects on a mismatch if the `store` is not a `SyncableStateStore`, as such a node cannot sync.
+- A failed `save` does not halt finalization, but a vote that could not be saved is not sent; see `node.checkpointError`.
 - A restarted node resumes in the view it last voted in, and catches up with later ones through the normal protocol or `importSyncState`. If it had voted for a block that is still undecided, it proposes and votes for nothing else until the next view, which can cost one `viewTimeout`.
-- `importSyncState` awaits `store.flush()` when the store has one, so synced state is durable before the node continues.
+- `importSyncState` awaits `store.flush()` when the store has one, so synced state is durable before the node continues, and then writes the checkpoint. A crash between the two is the case above: the node needs another sync.
 
 ## Provenance
 

@@ -1,7 +1,7 @@
 /**
  * A validator over a durable store + checkpoint resumes from its last
- * committed height after a restart (issue #55), and refuses to resume if the
- * checkpoint and store disagree.
+ * committed height after a restart (issue #55), and takes no part in consensus
+ * if the checkpoint and store disagree (see also needs-sync.test.ts).
  */
 
 import { describe, it, expect } from 'vitest'
@@ -52,6 +52,22 @@ async function mine(n: RaijinTestNode, nonce: bigint) {
   for (let i = 0; i < 50 && (n.latestBlock?.header.number ?? 0n) < nonce + 1n; i++) {
     await new Promise((r) => setTimeout(r, 5))
   }
+}
+
+/** Up, but proposing nothing, although this single validator always leads. */
+async function expectSilent(n: RaijinTestNode, reason: RegExp) {
+  await n.node.ready()
+  expect(n.node.needsSync).toBe(true)
+  expect(n.node.needsSyncReason).toMatch(reason)
+  n.start()
+  await n.submitTx(funded, key, 5n, 1n)
+  const before = n.latestBlock
+  const root = await n.store.root()
+  expect(n.node.consensus.isLeader).toBe(true)
+  expect(await n.proposeBlock()).toBeNull()
+  expect(n.node.consensus.running).toBe(false)
+  expect(n.latestBlock).toBe(before)
+  expect(equal(await n.store.root(), root)).toBe(true)
 }
 
 describe('validator persistence', () => {
@@ -114,7 +130,7 @@ describe('validator persistence', () => {
     expect(second.latestBlock!.header.number).toBe(2n)
   })
 
-  it('refuses a checkpoint that disagrees with the state store', async () => {
+  it('does not run on a checkpoint that disagrees with the state store', async () => {
     const disk = new MemoryKVBackend()
     const cpDisk = new MemoryKVBackend()
     const first = boot(disk, cpDisk, await PersistentStateStore.open(disk))
@@ -125,10 +141,26 @@ describe('validator persistence', () => {
     // Store from a different history (here: genesis only) + this checkpoint.
     const other = new MemoryKVBackend()
     const mismatched = boot(other, cpDisk, await PersistentStateStore.open(other))
-    await expect(mismatched.node.ready()).rejects.toThrow(/checkpoint/)
+    const saved = await kvCheckpointStore(cpDisk).load()
+    await expectSilent(mismatched, /checkpoint \(block 1\) does not match/)
+    expect(await kvCheckpointStore(cpDisk).load()).toEqual(saved) // votes included
   })
 
-  it('refuses a store that is ahead of a checkpoint with no final block (crash while block 1 was being saved, #75)', async () => {
+  it('refuses such a checkpoint if the store could not be synced', async () => {
+    const disk = new MemoryKVBackend()
+    const cpDisk = new MemoryKVBackend()
+    const first = boot(disk, cpDisk, await PersistentStateStore.open(disk))
+    await first.node.ready(); first.start(); await Promise.resolve()
+    await mine(first, 0n)
+    first.stop()
+
+    const store = await PersistentStateStore.open(new MemoryKVBackend())
+    Object.defineProperty(store, 'importData', { value: undefined })
+    const mismatched = boot(disk, cpDisk, store)
+    await expect(mismatched.node.ready()).rejects.toThrow(/checkpoint .*does not match the state store/)
+  })
+
+  it('does not run on a store that is ahead of a checkpoint with no final block (crash while block 1 was being saved, #75)', async () => {
     const disk = new MemoryKVBackend()
     const cpDisk = new MemoryKVBackend()
     // Keep every record the node writes, to restart from the one before block 1's.
@@ -152,7 +184,7 @@ describe('validator persistence', () => {
 
     // Store holds block 1, checkpoint does not.
     const second = boot(disk, crashedCp, await PersistentStateStore.open(disk))
-    await expect(second.node.ready()).rejects.toThrow(/checkpoint .*does not match the state store/)
+    await expectSilent(second, /checkpoint \(no final block yet\) does not match/)
   })
 
   it('works without genesis (legacy mode) too', async () => {
