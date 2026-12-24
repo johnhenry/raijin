@@ -71,7 +71,7 @@ export interface ValidatorNodeConfig {
   /**
    * Initial validator public keys (including self). Ignored in favour of
    * `genesis.validators` when `genesis` is set (and must then agree with it,
-   * or be omitted).
+   * or be omitted, unless `unsafeDiscardVotesAtHeight` is set).
    */
   validators?: Uint8Array[]
   /**
@@ -110,6 +110,22 @@ export interface ValidatorNodeConfig {
    * faulty: more than `f` such restarts can fork the chain (raijin#69).
    */
   checkpoint?: CheckpointStore
+  /**
+   * **UNSAFE: can fork the chain.** For a chain that has halted because more
+   * than `f` validators are gone for good (raijin#78). Read "Recovering a halted
+   * chain" in the README before using it.
+   *
+   * The number of the block that cannot be decided, which is `latestBlock` plus
+   * 1. A node whose checkpoint is at that height keeps its last final block but
+   * ignores votes recorded under another validator set, and `validators` applies
+   * at once. At any other height it does nothing. `consensus.votesDiscarded`
+   * says what happened. See `PBFTConfig.unsafeDiscardVotesAtHeight`.
+   *
+   * With a `genesis`, this also allows `validators` to differ from
+   * `genesis.validators`, and to replace them. Keep both settings from then on:
+   * without them, the node goes back to the validators in `genesis`.
+   */
+  unsafeDiscardVotesAtHeight?: bigint
 }
 
 /**
@@ -314,11 +330,12 @@ export class ValidatorNode {
           `ValidatorNode: genesis.chainId (${genesis.chainId}) does not match chainId (${config.chainId})`,
         )
       }
-      if (validators.length > 0 && !sameKeys(validators, genesis.validators)) {
+      const replaced = validators.length > 0 && !sameKeys(validators, genesis.validators)
+      if (replaced && config.unsafeDiscardVotesAtHeight === undefined) {
         throw new Error('ValidatorNode: `validators` disagrees with `genesis.validators` — set only one, or make them identical')
       }
       this.#genesis = genesis
-      this.#initConsensus(genesis.validators)
+      this.#initConsensus(replaced ? validators : genesis.validators)
       this.#genesisApplied = false
       this.#ready = this.#prepareGenesis(genesis)
       this.#ready.catch(() => {}) // surfaced via ready()/create(); never an unhandled rejection
@@ -384,6 +401,7 @@ export class ValidatorNode {
       viewTimeout,
       sign: identity.sign,
       verify: identity.verify,
+      unsafeDiscardVotesAtHeight: this.#config.unsafeDiscardVotesAtHeight,
       voteStore: this.#config.checkpoint && {
         load: async () => this.#votes,
         save: async (votes) => {

@@ -93,7 +93,7 @@ if (consensus.isLeader) await consensus.propose(block)
 
 ### `PBFTConsensus`
 
-`new PBFTConsensus(config: PBFTConfig)` — config fields: `identity`, `chainId` (**required**, `bigint`), `validators`, `transport`, `timer`, `stateMachine`, `sign`, `verify` (**required**, `SignatureVerifier`), optional `blockTime` (ms, default 2000), optional `viewTimeout` (ms, default 10000), optional `voteStore` (see [Restarts](#restarts)).
+`new PBFTConsensus(config: PBFTConfig)` — config fields: `identity`, `chainId` (**required**, `bigint`), `validators`, `transport`, `timer`, `stateMachine`, `sign`, `verify` (**required**, `SignatureVerifier`), optional `blockTime` (ms, default 2000), optional `viewTimeout` (ms, default 10000), optional `voteStore` (see [Restarts](#restarts)), optional `unsafeDiscardVotesAtHeight` (`bigint`, see [Recovering a halted chain](#recovering-a-halted-chain)).
 
 | Member | Purpose |
 | --- | --- |
@@ -106,6 +106,7 @@ if (consensus.isLeader) await consensus.propose(block)
 | `phase` | `PBFTPhase`: `Idle → PrePrepared → Prepared → Committed → Idle`. |
 | `isLeader` / `currentLeader` | Leader for the current view (round-robin over the validator set). |
 | `running` | Whether `start()` has been called. |
+| `votesDiscarded` | Whether `restore()` ignored the recorded votes because of `unsafeDiscardVotesAtHeight`. |
 
 View changes: if the view timer expires without progress, the node broadcasts `view-change` for `view + 1`; once `quorumSize()` validly-signed view-change messages from *distinct* senders accumulate, everyone rotates, clears in-flight rounds, and the new leader takes over. A view change only ever moves forward — a message for a view at or below the current one is dropped, so a replayed quorum cannot rewind the node.
 
@@ -133,6 +134,16 @@ A validator that restarts must not contradict what it voted for before ([#69](ht
 - **Every node must make the same change at the same height**, for example in an `onBlockFinalized` handler for the block that decides it. There the change takes effect right away. One made later has to wait, and a node that restarts while it waits, before voting at that height, comes back with the new set too early: the others ignore it until that block is final and it has synced.
 - A removed validator should keep running until the others have finalized that block, since its vote still counts for it.
 - The engine works on a copy made with `all()`, so overriding methods in a `ValidatorSet` subclass has no effect on it.
+
+### Recovering a halted chain
+
+If more than `f` validators are gone for good, no block becomes final any more. Removing them from the set does not help, because the change waits for the next final block, and a node restarted with a `voteStore` keeps the set it recorded ([#78](https://github.com/johnhenry/raijin/issues/78)).
+
+`unsafeDiscardVotesAtHeight` is the way out. Stop **every** remaining engine and start each again with the same smaller `validators` and with this option set to the number of the block that cannot be decided (the last final one plus 1). `restore()` then ignores the recorded votes, and the new set applies from that block on. `votesDiscarded` tells you whether it did.
+
+**It is unsafe because it gives up the guarantee against forks for that block.** If a validator that is gone, or anyone it told, has block `n` as final, the remaining ones may now finalize a different block `n`. The [validator README](https://github.com/johnhenry/raijin/blob/main/packages/validator/README.md#recovering-a-halted-chain) says how to check for that first and what to do then; follow it for a bare engine as well.
+
+The option does nothing at any other height, and nothing to votes already recorded under the new set. So an engine that restarts with it does not contradict what it voted for after the recovery. There is no way to do this on a running engine.
 
 ### `ValidatorSet`
 

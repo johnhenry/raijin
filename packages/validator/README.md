@@ -14,6 +14,8 @@ Composition root wiring core, consensus, and mempool into a runnable validator n
 - [Quick start — a one-validator chain](#quick-start-a-one-validator-chain)
 - [API](#api)
 - [Running more than one node](#running-more-than-one-node)
+- [Persistence and restarts](#persistence-and-restarts)
+- [Recovering a halted chain](#recovering-a-halted-chain)
 - [Provenance](#provenance)
 - [License](#license)
 
@@ -61,7 +63,7 @@ With one validator the node is always leader: the block timer fires, `BlockProdu
 
 ### `ValidatorNode` / `ValidatorNodeConfig`
 
-Config: `chainId` (**required**, `bigint`), `identity` (`{ publicKey, sign, verify }`), `transport` (`NetworkTransport`), `timer` (`ConsensusTimer`), `store` (`StateStore`), plus optional `blockTime` (ms, default 2000), `validators` (default `[]` — see trap above), `maxTxPerBlock` (default 100), `maxMempoolSize` (default 4096), `gossip`, `genesis`, `genesisHash` (below).
+Config: `chainId` (**required**, `bigint`), `identity` (`{ publicKey, sign, verify }`), `transport` (`NetworkTransport`), `timer` (`ConsensusTimer`), `store` (`StateStore`), plus optional `blockTime` (ms, default 2000), `validators` (default `[]` — see trap above), `maxTxPerBlock` (default 100), `maxMempoolSize` (default 4096), `gossip`, `genesis`, `genesisHash` (below), `checkpoint` (see [Persistence and restarts](#persistence-and-restarts)) and `unsafeDiscardVotesAtHeight` (see [Recovering a halted chain](#recovering-a-halted-chain)).
 
 **`identity.verify` argument order changed in 0.1.0** to `(publicKey, signature, message)` — see `@johnhenry/raijin-core`.
 
@@ -152,6 +154,42 @@ const node = await ValidatorNode.create({ ..., store, checkpoint })
 - A failed `save` does not halt finalization, but a vote that could not be saved is not sent; see `node.checkpointError`.
 - A restarted node resumes in the view it last voted in, and catches up with later ones through the normal protocol or `importSyncState`. If it had voted for a block that is still undecided, it proposes and votes for nothing else until the next view, which can cost one `viewTimeout`.
 - `importSyncState` awaits `store.flush()` when the store has one, so synced state is durable before the node continues, and then writes the checkpoint. A crash between the two is the case above: the node needs another sync.
+
+## Recovering a halted chain
+
+The chain goes on as long as no more than `f` validators are missing (1 of 4, 2 of 7). If more are gone **for good** (keys or disks lost), it stops, and restarting the others with a shorter `validators` list does not help: each keeps the set it was using for the block it has not decided ([#78](https://github.com/johnhenry/raijin/issues/78)). If the missing ones can come back with their checkpoints, wait for them instead. Nothing below is needed then.
+
+`unsafeDiscardVotesAtHeight: n` makes a node that starts with block `n` undecided forget its votes, keep its last final block `n - 1`, and use the configured `validators` at once.
+
+> **This can fork the chain.** Votes are what stops two different blocks `n` from both becoming final. A validator that is gone, or a client that heard from it, may already have block `n` as final. The checks below find that out as long as the remaining validators are honest and still have their checkpoints, and as long as fewer validators are being removed than make a quorum (3 of 4, 5 of 7; that many could have finalized a block without any of the others).
+
+All remaining operators have to do this together:
+
+1. **Bring the remaining nodes to one height.** Compare `latestBlock` on all of them, and `syncFrom` the highest on the others. If any node, also one that is being removed, has a later final block, that one counts. `n` is its number plus 1.
+2. **Look for a block that may be final elsewhere.** On every remaining node, read `node.consensus.exportSyncState().prepared` (`encodeMessage` and `decodeMessage` are in `@johnhenry/raijin-core`, `save` is yours):
+
+   ```ts
+   const { prepared } = node.consensus.exportSyncState()
+   if (prepared?.block.header.number === n) save(encodeMessage(prepared.block), prepared.view)
+   ```
+
+   - Set on none: no removed validator has finalized block `n`.
+   - Set on at least one: it may be final. Keep the block with the highest `prepared.view`; it has to be proposed again in step 5.
+3. **Stop every node.** Make sure the removed validators do not start again either: one that comes back with its old set cannot join, but it can still show others a different block `n`. Back up the checkpoints.
+4. **Restart the nodes** with the same new `validators`, in the same order, and with `unsafeDiscardVotesAtHeight: n`. Start the first validator in the list last, because it leads view 0. After `ready()`, `node.consensus.votesDiscarded` must be `true` on each. If not, stop: `n` or `validators` is wrong, or the node had recorded no vote.
+5. **If step 2 found a block**, propose it on the first validator right after it starts, before anything else can be:
+
+   ```ts
+   node.start()
+   await node.consensus.propose(decodeMessage(savedBlock))
+   ```
+
+   It then becomes final as the same block, with the same hash. Submit no transactions before that: without any, no node proposes a block of its own. If the view changes first, propose the block again on the node where `node.consensus.isLeader` is now true. Any other block `n` may be a fork.
+6. **When block `n` is final, remove the option.** It does nothing at any other height, and it does not drop votes made under the new set, so forgetting it, or restarting in between, does no harm.
+
+With a `genesis`, set `validators` as well as `genesis`. The option allows the two to differ, and the genesis hash stays the same. In that case **keep both settings for good** instead of step 6: without the option such a node refuses to start, and with only `genesis` it would go back to the old validators.
+
+The new set tolerates fewer faults: two validators left of four need both to be online. The list may name replacements too; each needs a state sync before it can vote.
 
 ## Provenance
 
