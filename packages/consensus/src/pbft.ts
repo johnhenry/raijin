@@ -248,7 +248,7 @@ export class PBFTConsensus {
   // votes instead of an assertion that a quorum happened.
   #prepares = new Map<string, Map<string, PrepareMessage>>()
   #commits = new Map<string, Map<string, CommitMessage>>()
-  #viewChanges = new Map<string, Map<string, ViewChangeMessage>>() // newView → (validator_hex → message), deduped by sender
+  #viewChanges = new Map<string, Map<string, ViewChangeMessage>>() // newView → (validator_hex → message), only the highest view per sender
   /**
    * The VIEW-CHANGE quorum that justified the *current* view (empty for
    * view 0, which needs no justification). `#doViewChange` clears
@@ -848,11 +848,13 @@ export class PBFTConsensus {
     this.#viewOpened = true
     this.#vote = { view: msg.view, number: msg.block.header.number, digest }
 
-    // Sign before saving: that can take long enough for the round to finish
-    // without us, and the vote belongs to the set that is deciding it.
-    const signature = await this.#signVote('prepare', msg.view, msg.sequence, digest)
-    if (!(await this.#remember())) return
-    if (!(await this.#sendPrepare(msg.view, msg.sequence, digest, signature))) return
+    if (this.#isValidator()) {
+      // Sign before saving: that can take long enough for the round to finish
+      // without us, and the vote belongs to the set that is deciding it.
+      const signature = await this.#signVote('prepare', msg.view, msg.sequence, digest)
+      if (!(await this.#remember())) return
+      if (!(await this.#sendPrepare(msg.view, msg.sequence, digest, signature))) return
+    }
 
     // Now that we know (view, sequence), replay any PREPARE/COMMIT that
     // arrived for it before we did — see `#pendingPrepares`/`#pendingCommits`.
@@ -884,6 +886,7 @@ export class PBFTConsensus {
     this.#viewOpened = true
     this.#takeBuffered(view, sequence)
     this.#vote = { view, number: block.header.number, digest }
+    if (!this.#isValidator()) return
     if (!(await this.#remember())) return
 
     for (const type of ['prepare', 'commit'] as const) {
@@ -972,13 +975,23 @@ export class PBFTConsensus {
    * Short of that, `f + 1` requests for views above our own make us join them.
    */
   async #countViewChange(msg: ViewChangeMessage): Promise<void> {
+    if (!this.#validators.has(msg.from)) return
     const key = msg.newView.toString()
+    const sender = toHex(msg.from)
+    // One message per sender, for the highest view it asked for: a validator
+    // that asks for a view takes no part in any before it, and one that signs
+    // requests for ever more views must not fill our memory with them.
+    for (const [view, requests] of this.#viewChanges) {
+      const held = requests.get(sender)
+      if (!held) continue
+      if (held.newView > msg.newView) return
+      requests.delete(sender)
+      if (requests.size === 0) this.#viewChanges.delete(view)
+    }
     if (!this.#viewChanges.has(key)) {
       this.#viewChanges.set(key, new Map())
     }
-    // Dedup by sender: a single validator (Byzantine or just re-broadcasting)
-    // must not be able to count more than once toward the quorum.
-    this.#viewChanges.get(key)!.set(toHex(msg.from), msg)
+    this.#viewChanges.get(key)!.set(sender, msg)
 
     const count = this.#viewChanges.get(key)!.size
     if (count >= this.#validators.quorumSize()) {
@@ -1002,16 +1015,12 @@ export class PBFTConsensus {
    */
   #viewToJoin(): bigint | null {
     if (!this.#running) return null
-    // A validator only ever moves on, so its highest request is where it is now.
-    const wanted = new Map<string, bigint>()
-    for (const requests of this.#viewChanges.values()) {
-      for (const [sender, { newView }] of requests) {
-        if (newView <= this.#view || newView <= this.#viewChangeTarget) continue
-        if (newView > (wanted.get(sender) ?? 0n)) wanted.set(sender, newView)
-      }
-    }
-    if (wanted.size <= this.#validators.maxFaults) return null
-    return [...wanted.values()].reduce((a, b) => (b < a ? b : a))
+    // One request per sender (see `#countViewChange`).
+    const wanted = [...this.#viewChanges.values()]
+      .flatMap((requests) => [...requests.values()].map(({ newView }) => newView))
+      .filter((newView) => newView > this.#view && newView > this.#viewChangeTarget)
+    if (wanted.length <= this.#validators.maxFaults) return null
+    return wanted.reduce((a, b) => (b < a ? b : a))
   }
 
   /**
@@ -1181,6 +1190,7 @@ export class PBFTConsensus {
 
   async #addPrepare(msg: PrepareMessage): Promise<void> {
     if (msg.view !== this.#view) return // counted per view; this one is over
+    if (!this.#validators.has(msg.from)) return // our own, if we are not in the set
     const key = this.#roundKey(msg.sequence, msg.digest)
     if (!this.#prepares.has(key)) {
       this.#prepares.set(key, new Map())
@@ -1219,6 +1229,13 @@ export class PBFTConsensus {
       prepares: [...this.#prepares.get(this.#roundKey(sequence, digest))!.values()],
     })
 
+    if (!this.#isValidator()) {
+      // No COMMIT of our own to count, but there may be a quorum already.
+      const commits = this.#commits.get(this.#roundKey(sequence, digest))
+      if (commits && commits.size >= this.#validators.quorumSize()) await this.#onCommitted(vote)
+      return
+    }
+
     // Sign the digest and send COMMIT (signed before saving, like a PREPARE)
     const signature = await this.#signVote('commit', view, sequence, digest)
     if (!(await this.#remember())) return
@@ -1230,6 +1247,7 @@ export class PBFTConsensus {
 
   async #addCommit(msg: CommitMessage): Promise<void> {
     if (msg.view !== this.#view) return
+    if (!this.#validators.has(msg.from)) return
     const key = this.#roundKey(msg.sequence, msg.digest)
     if (!this.#commits.has(key)) {
       this.#commits.set(key, new Map())
@@ -1242,7 +1260,7 @@ export class PBFTConsensus {
     }
   }
 
-  async #onCommitted(vote: CommitMessage): Promise<void> {
+  async #onCommitted(vote: PrepareMessage | CommitMessage): Promise<void> {
     if (this.#phase !== PBFTPhase.Prepared) return
     if (!this.#pendingBlock || !this.#isForPending(vote)) return
     this.#phase = PBFTPhase.Committed
@@ -1389,6 +1407,10 @@ export class PBFTConsensus {
    * must not go back to it.
    */
   async #requestViewChange(wanted = this.#view + 1n): Promise<void> {
+    // Not a validator: nobody counts our request, so we go on following this
+    // view until the validators leave it.
+    if (!this.#isValidator()) return this.#startViewTimer()
+
     const newView = wanted > this.#viewChangeTarget ? wanted : this.#viewChangeTarget
     const sequence = this.#sequence
     // From this line on we no longer vote in any view before `newView`, so
@@ -1472,9 +1494,10 @@ export class PBFTConsensus {
    * `mayPropose` false suppresses the re-proposal (see `importSyncState`).
    */
   async #doViewChange(newView: bigint, mayPropose = true): Promise<void> {
-    // Taken before the wait below, which can end in a change of validators and
-    // then clears `#viewChanges`. Peers still on this height can use it.
-    const justifying = this.#viewChanges.get(newView.toString())
+    // Copied before the wait below, during which a sender may ask for a later
+    // view, or the validators may change, and `#viewChanges` loses entries.
+    // Peers still on this height can use it.
+    const justifying = [...(this.#viewChanges.get(newView.toString())?.values() ?? [])]
 
     // A block that reached its COMMIT quorum is decided; let it finish
     // applying before the round it belongs to is cleared.
@@ -1488,7 +1511,7 @@ export class PBFTConsensus {
     // `importSyncState`) by the externally-supplied quorum it seeds into
     // `#viewChanges` after independently verifying it — both are real,
     // verified quorums by the time they reach here.
-    this.#viewJustification = justifying ? [...justifying.values()] : []
+    this.#viewJustification = justifying
 
     // Announce the completed view change (raijin#53): previously nothing
     // ever produced a NEW-VIEW message, so a node on the far side of a
@@ -1638,6 +1661,16 @@ export class PBFTConsensus {
   }
 
   // ── Helpers ─────────────────────────────────────────────────────────
+
+  /**
+   * Whether this node may vote. One that is not in the set in use, such as a
+   * validator that has been removed, follows the others without voting: it
+   * finalizes on their quorum alone, and its own votes must not stand in for one
+   * of them.
+   */
+  #isValidator(): boolean {
+    return this.#validators.has(this.#identity)
+  }
 
   /** Whether this node is in `view` and has not asked to leave it. */
   #votesIn(view: bigint): boolean {
