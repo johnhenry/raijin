@@ -34,13 +34,13 @@ class Disk implements VoteStore {
 }
 
 /** One real engine. The rest of the network is the test. */
-async function boot(identity: Uint8Array, voteStore?: VoteStore, members = old, tip?: Block) {
+async function boot(identity: Uint8Array, voteStore?: VoteStore, members = old, tip?: Block, unsafeDiscardVotesAtHeight?: bigint) {
   let handler: (from: Uint8Array, msg: ConsensusMessage) => unknown = () => {}
   const sent: ConsensusMessage[] = []
   const timer = new MockTimer()
   const validators = new ValidatorSet(members)
   const engine = new PBFTConsensus({
-    identity, chainId: 1n, validators, timer, voteStore,
+    identity, chainId: 1n, validators, timer, voteStore, unsafeDiscardVotesAtHeight,
     transport: {
       broadcast: (msg) => { sent.push(msg) },
       send: (_to, msg) => { sent.push(msg) },
@@ -311,6 +311,71 @@ describe('a change to the validator set', () => {
     node.timer.advance(20000)
     await settle()
     expect(node.votes()).toEqual(['view-change'])
+  })
+})
+
+describe('unsafeDiscardVotesAtHeight (raijin#78)', () => {
+  const survivors = [c, b] // c leads view 0, as a did before
+  /** b's record after it voted for X and asked for view 1, under the old set. */
+  const halted = async () => {
+    const disk = new Disk()
+    const node = await boot(b, disk)
+    await node.receive(await proposal(X))
+    node.timer.advance(10000)
+    await settle()
+    expect(node.votes()).toEqual(['prepare', 'view-change'])
+    return disk
+  }
+
+  it('drops votes made under another set, which then no longer applies', async () => {
+    const disk = await halted()
+    const stuck = await boot(b, disk, survivors)
+    expect(stuck.engine.votesDiscarded).toBe(false)
+    expect(equal(stuck.engine.currentLeader, a)).toBe(true)
+
+    const node = await boot(b, disk, survivors, undefined, 1n)
+    expect(node.engine.votesDiscarded).toBe(true)
+    expect(equal(node.engine.currentLeader, c)).toBe(true)
+    await node.receive(await proposal(Y, survivors))
+    expect(node.votes()).toEqual(['prepare']) // it had voted for X
+  })
+
+  it('keeps votes made under the new set, so it is safe to restart with it', async () => {
+    const disk = await halted()
+    await (await boot(b, disk, survivors, undefined, 1n)).receive(await proposal(Y, survivors))
+    const again = await boot(b, disk, survivors, undefined, 1n)
+    expect(again.engine.votesDiscarded).toBe(false)
+    await again.receive(await proposal(X, survivors))
+    expect(again.votes()).toEqual([])
+    await again.receive(await proposal(Y, survivors))
+    expect(again.votes()).toEqual(['prepare'])
+  })
+
+  it('does nothing at another height', async () => {
+    for (const height of [0n, 2n, 100n]) {
+      const node = await boot(b, await halted(), survivors, undefined, height)
+      expect(node.engine.votesDiscarded, `${height}`).toBe(false)
+      expect(equal(node.engine.currentLeader, a), `${height}`).toBe(true)
+    }
+  })
+
+  it('does nothing if the record says that height is final', async () => {
+    const disk = new Disk()
+    const before = await boot(b, disk, old, block(5, 1n))
+    before.timer.advance(10000)
+    await settle()
+    expect(disk.record).not.toBeNull()
+    const node = await boot(b, disk, survivors, undefined, 1n) // not told about block 1
+    expect(node.engine.votesDiscarded).toBe(false)
+  })
+
+  it('does nothing without a record', async () => {
+    const node = await boot(b, new Disk(), survivors, undefined, 1n)
+    expect(node.engine.votesDiscarded).toBe(false)
+  })
+
+  it('has to be a bigint', async () => {
+    await expect(boot(b, new Disk(), survivors, undefined, 1 as never)).rejects.toThrow(TypeError)
   })
 })
 

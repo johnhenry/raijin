@@ -53,6 +53,8 @@ export interface RaijinTestNodeConfig {
   store?: StateStore
   /** Durable chain-tip record (see `ValidatorNodeConfig.checkpoint`). */
   checkpoint?: CheckpointStore
+  /** See `ValidatorNodeConfig.unsafeDiscardVotesAtHeight`. */
+  unsafeDiscardVotesAtHeight?: bigint
 }
 
 export class RaijinTestNode {
@@ -69,7 +71,10 @@ export class RaijinTestNode {
     this.publicKey = config.publicKey
     this.store = config.store ?? new InMemoryStateStore()
 
-    // `validators` is omitted when a genesis (which carries them) is given.
+    // `validators` is omitted when a genesis (which carries them) is given,
+    // except to replace those of a halted chain.
+    const { unsafeDiscardVotesAtHeight } = config
+    const fromGenesis = config.genesis && unsafeDiscardVotesAtHeight === undefined
     this.node = new ValidatorNode({
       chainId: config.chainId ?? 1n,
       identity: {
@@ -80,13 +85,14 @@ export class RaijinTestNode {
       transport: config.transport,
       timer: config.timer,
       store: this.store,
-      validators: config.genesis ? undefined : config.validators,
+      validators: fromGenesis ? undefined : config.validators,
       blockTime: config.blockTime ?? 2000,
       viewTimeout: config.viewTimeout,
       gossip: config.gossip,
       genesis: config.genesis,
       genesisHash: config.genesisHash,
       checkpoint: config.checkpoint,
+      unsafeDiscardVotesAtHeight,
     })
 
     this.node.onBlockFinalized((block) => {

@@ -129,6 +129,22 @@ export interface PBFTConfig {
    * and has to be counted among the `f` faulty ones (raijin#69).
    */
   voteStore?: VoteStore
+  /**
+   * **UNSAFE: can fork the chain.** For a chain that has halted because more
+   * than `f` validators are gone for good (raijin#78). Read "Recovering a halted
+   * chain" in the README before using it.
+   *
+   * The number of the block that cannot be decided, which is the last final one
+   * plus 1. If `restore()` finds this node at that height with votes recorded
+   * under another validator set, it ignores them and `validators` applies at
+   * once. If another node has finalized a block there, this one may now finalize
+   * a different one.
+   *
+   * It does nothing at any other height, nor for votes already recorded under
+   * `validators`, so a restart does not discard the new votes as well. See
+   * `votesDiscarded`.
+   */
+  unsafeDiscardVotesAtHeight?: bigint
 }
 
 /** What a `voteStore` record holds. */
@@ -149,6 +165,10 @@ interface Vote {
   view: bigint
   number: bigint
   digest: Uint8Array
+}
+
+function sameKeys(a: Uint8Array[], b: Uint8Array[]): boolean {
+  return a.length === b.length && a.every((key, i) => equal(key, b[i]))
 }
 
 /** The certificate for block `number` prepared in the highest view, if any. */
@@ -217,6 +237,8 @@ export class PBFTConsensus {
   #viewTimeout: number
   #voteStore: VoteStore | null
   #restored = false
+  #discardVotesAt: bigint | null
+  #votesDiscarded = false
   /** The last write to `#voteStore`; they go one at a time, in order. */
   #saving: Promise<unknown> = Promise.resolve()
 
@@ -392,12 +414,19 @@ export class PBFTConsensus {
       throw new TypeError('PBFTConsensus: chainId is required and must be a bigint')
     }
 
+    const discardVotesAt = config.unsafeDiscardVotesAtHeight ?? null
+    // A number would never equal a height, and the option would do nothing.
+    if (discardVotesAt !== null && typeof discardVotesAt !== 'bigint') {
+      throw new TypeError('PBFTConsensus: unsafeDiscardVotesAtHeight must be a bigint')
+    }
+
     this.#identity = config.identity
     this.#identityHex = toHex(config.identity)
     this.#chainId = config.chainId
     this.#configuredValidators = config.validators
     this.#validators = new ValidatorSet(config.validators.all())
     this.#voteStore = config.voteStore ?? null
+    this.#discardVotesAt = discardVotesAt
     this.#transport = config.transport
     this.#timer = config.timer
     this.#stateMachine = config.stateMachine
@@ -420,8 +449,10 @@ export class PBFTConsensus {
   async restore(): Promise<void> {
     if (this.#restored || !this.#voteStore) return
     const bytes = await this.#voteStore.load()
-    if (bytes) {
-      const record = decodeMessage<VoteRecord>(bytes)
+    const record = bytes && decodeMessage<VoteRecord>(bytes)
+    if (record && this.#mustDiscard(record)) {
+      this.#votesDiscarded = true
+    } else if (record) {
       this.#view = record.view
       this.#viewChangeTarget = record.viewChangeTarget
       this.#viewJustification = record.viewJustification
@@ -439,6 +470,13 @@ export class PBFTConsensus {
       }
     }
     this.#restored = true
+  }
+
+  /** Whether `unsafeDiscardVotesAtHeight` is about this record. */
+  #mustDiscard({ finalized, validators }: VoteRecord): boolean {
+    return this.#discardVotesAt === this.#lastFinalizedNumber + 1n
+      && finalized <= this.#lastFinalizedNumber // else that height is decided
+      && !sameKeys(validators, this.#configuredValidators.all())
   }
 
   /** Start the consensus engine. */
@@ -568,6 +606,10 @@ export class PBFTConsensus {
   get currentLeader(): Uint8Array {
     return this.#validators.leaderForView(this.#view)
   }
+
+  /** Whether `restore()` ignored this node's recorded votes because of
+   *  `unsafeDiscardVotesAtHeight`. */
+  get votesDiscarded(): boolean { return this.#votesDiscarded }
 
   /** Whether the engine is running. */
   get running(): boolean { return this.#running }
@@ -1167,8 +1209,7 @@ export class PBFTConsensus {
    */
   #adoptValidators(): void {
     const next = this.#configuredValidators.all()
-    const current = this.#validators.all()
-    if (next.length === current.length && next.every((key, i) => equal(key, current[i]))) return
+    if (sameKeys(next, this.#validators.all())) return
     this.#validators = new ValidatorSet(next)
     this.#prepared = null
     this.#viewChanges.clear()
