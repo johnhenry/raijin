@@ -15,6 +15,8 @@
  * (raijin#68):
  * - A validator that asks to leave a view stops voting in it, so its
  *   VIEW-CHANGE is its last word on what it prepared there.
+ * - The same goes for every view before the one it asks for, which may be more
+ *   than one ahead (see `#viewToJoin`).
  * - That VIEW-CHANGE carries its latest prepared certificate. Any quorum of
  *   them overlaps any COMMIT quorum in an honest validator, so a block that may
  *   have been finalized is always named; the new leader must re-propose it and
@@ -224,10 +226,10 @@ export class PBFTConsensus {
   #phase = PBFTPhase.Idle
   #running = false
   /**
-   * The highest view this node has asked to move to. While it is above
-   * `#view` the node has left `#view`: it takes no further part in it, because
-   * a block it prepared now would be missing from the VIEW-CHANGE it already
-   * sent (raijin#68).
+   * The highest view this node has asked to move to; it never goes down. While
+   * it is above `#view` the node has left `#view`, or only passes through it: it
+   * takes no part in it, because a block it prepared now would be missing from
+   * the VIEW-CHANGE it already sent (raijin#68).
    */
   #viewChangeTarget = 0n
   /** At most one block per view and height may get this node's vote. */
@@ -965,7 +967,10 @@ export class PBFTConsensus {
     await this.#countViewChange(msg)
   }
 
-  /** Count a verified VIEW-CHANGE, entering the view once there is a quorum. */
+  /**
+   * Count a verified VIEW-CHANGE, entering the view once there is a quorum.
+   * Short of that, `f + 1` requests for views above our own make us join them.
+   */
   async #countViewChange(msg: ViewChangeMessage): Promise<void> {
     const key = msg.newView.toString()
     if (!this.#viewChanges.has(key)) {
@@ -978,7 +983,35 @@ export class PBFTConsensus {
     const count = this.#viewChanges.get(key)!.size
     if (count >= this.#validators.quorumSize()) {
       await this.#doViewChange(msg.newView)
+      return
     }
+
+    const view = this.#viewToJoin()
+    if (view !== null) await this.#requestViewChange(view)
+  }
+
+  /**
+   * The view this node should ask for because others have, or null: PBFT's
+   * liveness rule (Castro and Liskov, 4.5.2). Without it, validators that are
+   * in different views each ask for the one after their own and no request ever
+   * gets a quorum (raijin#74).
+   *
+   * Among `f + 1` validators at least one is honest, so the `f` faulty ones
+   * cannot move anybody by themselves. For the same reason the smallest of the
+   * views they ask for is at most one that an honest validator wants.
+   */
+  #viewToJoin(): bigint | null {
+    if (!this.#running) return null
+    // A validator only ever moves on, so its highest request is where it is now.
+    const wanted = new Map<string, bigint>()
+    for (const requests of this.#viewChanges.values()) {
+      for (const [sender, { newView }] of requests) {
+        if (newView <= this.#view || newView <= this.#viewChangeTarget) continue
+        if (newView > (wanted.get(sender) ?? 0n)) wanted.set(sender, newView)
+      }
+    }
+    if (wanted.size <= this.#validators.maxFaults) return null
+    return [...wanted.values()].reduce((a, b) => (b < a ? b : a))
   }
 
   /**
@@ -1350,11 +1383,16 @@ export class PBFTConsensus {
 
   // ── View changes ────────────────────────────────────────────────────
 
-  async #requestViewChange(): Promise<void> {
-    const newView = this.#view + 1n
+  /**
+   * Leave the current view and ask for `wanted`, or for a view already asked
+   * for if that is higher: having told others that it is past a view, this node
+   * must not go back to it.
+   */
+  async #requestViewChange(wanted = this.#view + 1n): Promise<void> {
+    const newView = wanted > this.#viewChangeTarget ? wanted : this.#viewChangeTarget
     const sequence = this.#sequence
-    // From this line on we no longer vote in the current view, so `#prepared`
-    // is final as far as that view is concerned.
+    // From this line on we no longer vote in any view before `newView`, so
+    // `#prepared` is final as far as those views are concerned.
     this.#viewChangeTarget = newView
 
     const validators = this.#validators
@@ -1491,7 +1529,8 @@ export class PBFTConsensus {
 
     const next = this.#lastFinalizedNumber + 1n
     const own = this.#prepared?.block.header.number === next ? this.#prepared : null
-    const carried = this.isLeader && mayPropose
+    // Not if we have asked for a later view meanwhile: then we take no part here.
+    const carried = this.isLeader && mayPropose && this.#votesIn(newView)
       ? latestPrepared(this.#viewJustification, next) ?? own
       : null
 

@@ -574,11 +574,11 @@ describe('Byzantine validators', () => {
           const p2 = honestPeer(k2, validators)
           const genuine = await certify(makeBlock(1n, k1, 0x11))
 
+          // Two that count would do: k2 joins them (raijin#74) and that is a quorum.
           await puppet(k1).viewChange([k2], 1n, 1n)
-          await puppet(k3).viewChange([k2], 1n, 1n)
           await puppet(k4).viewChange([k2], 1n, 1n, await forge(genuine))
           await settle()
-          expect(p2.consensus.currentView, 'two valid VIEW-CHANGEs are no quorum').toBe(0n)
+          expect(p2.consensus.currentView, 'one valid VIEW-CHANGE moves nobody').toBe(0n)
 
           // The same message with the genuine certificate completes it.
           await puppet(k4).viewChange([k2], 1n, 1n, genuine)

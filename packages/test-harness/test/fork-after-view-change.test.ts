@@ -39,8 +39,12 @@ it('slow links never make honest validators finalize two blocks at one height', 
   slow([a], [c, d], 30000)
   await orch.drainFully()
 
-  // 10s: c and d have heard nothing, time out and ask for view 1.
+  // 10s: c and d have heard nothing, time out and ask for view 1. That takes
+  // five seconds to reach a and b, or they would join them at once (raijin#74).
+  slow([c, d], [a, b], 5000)
   await orch.advanceTime(5000)
+  orch.network.removeDelay(c, a)
+  orch.network.removeDelay(d, a)
   slow([c, d], [b], 30000)
 
   // 11s: the proposal arrives. If c and d still voted for it, a would finalize
