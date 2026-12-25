@@ -49,12 +49,14 @@ A genuinely fresh clone before a release:
 ## Repo-specific gotchas
 
 - **`raijin-test-harness` (`packages/test-harness`) is unpublished and
-  known-flaky.** Its 27 multi-node tests reach into
-  `../../consensus/test/helpers.ts` and drive timing-sensitive scenarios;
-  flakiness there under load is expected and not automatically a
-  regression — rerun in isolation before concluding otherwise. The 230
-  tests in the six publishable packages are deterministic and are the ones
-  that must be clean.
+  timing-sensitive.** Its multi-node tests reach into
+  `../../consensus/test/helpers.ts`. `TestOrchestrator.drainFully()` and
+  `advanceTime()` return once every engine is idle, however slow the machine
+  is (they count open `crypto.subtle` calls, see `src/crypto-activity.ts`);
+  use them instead of waiting a number of event-loop turns. Some tests still
+  have a wait loop of their own and can fail under load: rerun those in
+  isolation before concluding that something broke. The tests in the six
+  publishable packages are the ones that must be clean.
 - **Dependency layering**: `raijin-sdk` → `raijin-validator` → (
   `raijin-consensus`, `raijin-mempool`, `raijin-da`) → `raijin-core`.
   `raijin-core` has zero external dependencies (only

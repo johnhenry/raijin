@@ -21,6 +21,7 @@ import {
   mockVerifier,
   makeTestKey,
 } from '../../consensus/test/helpers.js'
+import { cryptoIdle } from './crypto-activity.js'
 import { PartitionableNetwork } from './network/partitionable-network.js'
 import { SeededPRNG } from './network/seeded-prng.js'
 import type { CheckpointStore, GossipConfig } from '@johnhenry/raijin-validator'
@@ -334,40 +335,27 @@ export class TestOrchestrator {
   }
 
   /**
-   * Drain the network fully, yielding between passes to let fire-and-forget
-   * async chains (PBFT signing, hashing, applyBlock) complete and enqueue
-   * their outbound messages. Uses macrotask yields, not wall-clock delays.
+   * Deliver messages until nothing is left to happen: no deliverable message,
+   * and no engine still working on one (or on a timer that fired).
    *
-   * Some of these chains are triggered directly by a timer firing (e.g.
-   * PBFTConsensus#requestViewChange, spawned fire-and-forget from the view
-   * timer callback) rather than by delivering a queued message — so on the
-   * very first pass, right after the timer fires, the queue can still be
-   * completely empty even though a broadcast is imminent once the pending
-   * `hash()`/`sign()` promises resolve. A single empty double-check isn't
-   * enough evidence that nothing is coming, so we require several
-   * consecutive idle passes (not just one) before concluding the network
-   * has actually quiesced.
+   * Engines start some work without anyone awaiting it, e.g. the VIEW-CHANGE
+   * a view timer asks for, so an empty queue does not mean that nothing is
+   * coming. `cryptoIdle` waits for that work, however long it takes.
+   *
+   * Throws after `maxMessages`, so that a message loop fails instead of
+   * hanging.
    */
-  async drainFully(maxPasses = 30, idleStreakToStop = 4): Promise<number> {
+  async drainFully(maxMessages = 100_000): Promise<number> {
     let total = 0
-    let idleStreak = 0
-    for (let i = 0; i < maxPasses; i++) {
-      const n = await this.drainAll()
-      total += n
-      // Yield to event loop — crypto.subtle operations (hashing, signing)
-      // are real async I/O, not microtasks. setTimeout(0) lets them complete.
-      await new Promise(r => setTimeout(r, 0))
-      const n2 = await this.drainAll()
-      total += n2
-
-      if (n === 0 && n2 === 0) {
-        idleStreak++
-        if (idleStreak >= idleStreakToStop) break
-      } else {
-        idleStreak = 0
+    for (;;) {
+      await cryptoIdle()
+      const delivered = await this.drainAll()
+      if (delivered === 0) return total
+      total += delivered
+      if (total > maxMessages) {
+        throw new Error(`drainFully: still not idle after ${total} messages`)
       }
     }
-    return total
   }
 
   /** Partition: block messages between two groups (reversible). */

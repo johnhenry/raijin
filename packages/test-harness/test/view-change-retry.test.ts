@@ -66,14 +66,8 @@ describe('View-change timer re-arms after an unanswered VIEW-CHANGE: 4-node clus
     // (self-processing is a direct call, not a network send, so it isn't
     // subject to the drop rate) -- 1 of the 3 needed. Nobody reaches quorum.
     await orch.advanceTime(600)
-    // Generous extra drain margin before checking "still stalled": this
-    // must reflect that the first VIEW-CHANGE round genuinely had every
-    // chance to go out (and be dropped), not that this check merely ran
-    // before its real async signing (crypto.subtle) finished. Getting this
-    // wrong would make the "still stalled" assertion below pass for the
-    // wrong reason. `drainFully` is a no-op once nothing is pending, so a
-    // large budget only matters under contention.
-    await orch.drainFully(300, 8)
+    // `advanceTime` returns once every engine is idle, so that round has
+    // gone out (and been dropped) before "still stalled" is checked.
 
     expect(orch.findLeader(), 'still stalled -- the first VIEW-CHANGE round was entirely lost').toBeNull()
     for (const id of ['b', 'c', 'd']) {
@@ -86,14 +80,8 @@ describe('View-change timer re-arms after an unanswered VIEW-CHANGE: 4-node clus
     // Wait past the retry backoff (2x the 500ms base -- see
     // `PBFTConsensus#armViewChangeRetry`). Without the fix, nothing would
     // ever fire again here and the cluster would stay stalled forever, no
-    // matter how long this waits. Drained with the same generous budget as
-    // above, for the same reason -- this scenario pushes through an
-    // unusually large burst of signing (two full VIEW-CHANGE rounds across
-    // three nodes), and real `crypto.subtle` calls can take longer to
-    // settle than the default drain budget assumes under heavy parallel
-    // test load.
+    // matter how long this waits.
     await orch.advanceTime(1200)
-    await orch.drainFully(300, 8)
 
     const newLeaderId = orch.findLeader()
     expect(newLeaderId, 'a later VIEW-CHANGE retry got through once the partition healed').not.toBeNull()
