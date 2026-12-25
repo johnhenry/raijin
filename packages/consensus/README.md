@@ -110,6 +110,8 @@ if (consensus.isLeader) await consensus.propose(block)
 
 View changes: if the view timer expires without progress, the node broadcasts `view-change` for `view + 1`; once `quorumSize()` validly-signed view-change messages from *distinct* senders accumulate, everyone rotates, clears in-flight rounds, and the new leader takes over. A view change only ever moves forward — a message for a view at or below the current one is dropped, so a replayed quorum cannot rewind the node.
 
+What a node keeps per validator is limited, however many messages that validator signs: one PREPARE and one COMMIT for the current round (only for the proposed block, once there is a proposal), the same for up to two rounds it has not reached yet, and its `view-change` for the highest view. The size of a single message is for the transport to limit.
+
 A node does not always wait for its own timer. When `f + 1` validators (`maxFaults + 1`) have asked for views above its own, it asks for the smallest of those, which may be more than one ahead. `f` faulty validators cannot trigger this. It brings together validators that are in different views, which a validator-set change can cause ([#74](https://github.com/johnhenry/raijin/issues/74)): a quorum signed under the old set proves nothing to the new one, so nobody can show a peer how it got to its view. **Limit:** if a set change leaves validators in different views *while others are offline*, those that remain may be neither a quorum for one view nor `f + 1` for later ones. They then make no progress until enough of the others are back.
 
 A block that may have been finalized survives the view change ([#68](https://github.com/johnhenry/raijin/issues/68)):

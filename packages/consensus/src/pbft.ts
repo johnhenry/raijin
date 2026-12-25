@@ -264,13 +264,16 @@ export class PBFTConsensus {
   #viewOpened = true
 
   // ── Message collection ──
-  // sequence:digest_hex → validator_hex → the actual signed message. Keeping the
-  // message (not just a marker that its sender voted) is what lets
+  // validator_hex → the one message of that validator worth keeping, so what a
+  // validator can make this node hold does not depend on how much it signs:
+  // - `#prepares`/`#commits`: its vote at `#sequence` (see `#holdVote`).
+  // - `#viewChanges`: its request for the highest view (see `#countViewChange`).
+  // Keeping the message (not just a marker that its sender voted) is what lets
   // `exportSyncState` hand a rejoining peer real, independently-verifiable
   // votes instead of an assertion that a quorum happened.
-  #prepares = new Map<string, Map<string, PrepareMessage>>()
-  #commits = new Map<string, Map<string, CommitMessage>>()
-  #viewChanges = new Map<string, Map<string, ViewChangeMessage>>() // newView → (validator_hex → message), deduped by sender
+  #prepares = new Map<string, PrepareMessage>()
+  #commits = new Map<string, CommitMessage>()
+  #viewChanges = new Map<string, ViewChangeMessage>()
   /**
    * The VIEW-CHANGE quorum that justified the *current* view (empty for
    * view 0, which needs no justification). `#doViewChange` clears
@@ -325,16 +328,13 @@ export class PBFTConsensus {
    * reports; `applyBlock`'s own number/parent-hash guard (`#onCommitted`) is
    * the second, independent line of defense against the same failure mode.
    *
-   * Buffered here (mirroring `#pendingPrepares`/`#pendingCommits`), keyed by
-   * "view:sequence", and replayed by `#onCommitted` once the round it was
-   * waiting on actually finalizes. Bounded the same way PREPARE/COMMIT
-   * lookahead is: only `#sequence + MAX_SEQUENCE_LOOKAHEAD` is ever
-   * buffered, so a Byzantine leader can't park unboundedly many rounds'
-   * worth of proposals in memory. At most one message per key — only the
-   * real leader for a view can produce a validly-signed PRE-PREPARE for it,
-   * so there is nothing to dedupe by sender the way prepares/commits are.
+   * Buffered here (mirroring `#pendingPrepares`/`#pendingCommits`) and
+   * replayed by `#onCommitted` once the round it was waiting on actually
+   * finalizes. One message is enough: only the real leader for a view can
+   * produce a validly-signed PRE-PREPARE for it, and only the next round's
+   * (`#sequence + MAX_SEQUENCE_LOOKAHEAD`) is of any use.
    */
-  #pendingPrePrepares = new Map<string, PrePrepareMessage>()
+  #nextPrePrepare: PrePrepareMessage | null = null
   /**
    * The last block this node saw reach a PREPARE quorum, with that quorum.
    * Sent in every VIEW-CHANGE. Replaced only by a newer one: not cleared by a
@@ -689,15 +689,15 @@ export class PBFTConsensus {
    * mid-round.
    */
   exportSyncState(): ConsensusSyncState {
-    const roundKey = this.#pendingDigest ? this.#roundKey(this.#sequence, this.#pendingDigest) : null
+    const digest = this.#pendingDigest
     return {
       view: this.#view,
       viewChangeJustification: [...this.#viewJustification],
       prepared: this.#prepared,
       sequence: this.#sequence,
       prePrepare: this.#pendingPrePrepare,
-      prepares: roundKey ? [...(this.#prepares.get(roundKey)?.values() ?? [])] : [],
-      commits: roundKey ? [...(this.#commits.get(roundKey)?.values() ?? [])] : [],
+      prepares: digest ? this.#votesFor(this.#prepares, digest) : [],
+      commits: digest ? this.#votesFor(this.#commits, digest) : [],
     }
   }
 
@@ -737,12 +737,9 @@ export class PBFTConsensus {
           `importSyncState: view-change justification for view ${state.view} does not meet quorum`,
         )
       }
-      // Seed `#viewChanges` with the verified quorum -- see
-      // `#seedViewChangeQuorum`'s docs (shared with `#handleNewView`).
-      this.#seedViewChangeQuorum(state.view, verified)
       // With a round already in flight, join that one (below) rather than
       // opening the view a second time if this node happens to lead it.
-      await this.#doViewChange(state.view, state.prePrepare === null)
+      await this.#doViewChange(state.view, verified, state.prePrepare === null)
     }
 
     if (state.prepared && await this.#verifyCertificate(state.prepared, state.view + 1n)) {
@@ -845,13 +842,13 @@ export class PBFTConsensus {
       // too would let one view produce two prepared certificates.
       if (msg.sequence <= this.#sequence) return
       if (msg.sequence > this.#sequence + MAX_SEQUENCE_LOOKAHEAD) return // too far ahead, drop
-      this.#pendingPrePrepares.set(this.#bufferKey(msg.view, msg.sequence), msg)
+      this.#nextPrePrepare = msg
       return
     }
 
     // The new leader is re-proposing the block we finalized last, for peers
     // that did not see it finalize. They need our votes to catch up.
-    if (!this.#viewOpened && this.#lastFinalizedDigest && equal(digest, this.#lastFinalizedDigest)) {
+    if (!this.#viewOpened && this.#isLastFinalized(digest)) {
       await this.#revoteFinalized(msg)
       return
     }
@@ -890,11 +887,16 @@ export class PBFTConsensus {
     this.#viewOpened = true
     this.#vote = { view: msg.view, number: msg.block.header.number, digest }
 
-    // Sign before saving: that can take long enough for the round to finish
-    // without us, and the vote belongs to the set that is deciding it.
-    const signature = await this.#signVote('prepare', msg.view, msg.sequence, digest)
-    if (!(await this.#remember())) return
-    if (!(await this.#sendPrepare(msg.view, msg.sequence, digest, signature))) return
+    if (this.#isValidator()) {
+      // Sign before saving: that can take long enough for the round to finish
+      // without us, and the vote belongs to the set that is deciding it.
+      const signature = await this.#signVote('prepare', msg.view, msg.sequence, digest)
+      if (!(await this.#remember())) return
+      if (!(await this.#sendPrepare(msg.view, msg.sequence, digest, signature))) return
+    } else if (this.#votesFor(this.#prepares, digest).length >= this.#validators.quorumSize()) {
+      // No PREPARE of our own to count, but there may be a quorum already.
+      await this.#onPrepared(msg)
+    }
 
     // Now that we know (view, sequence), replay any PREPARE/COMMIT that
     // arrived for it before we did — see `#pendingPrepares`/`#pendingCommits`.
@@ -926,6 +928,7 @@ export class PBFTConsensus {
     this.#viewOpened = true
     this.#takeBuffered(view, sequence)
     this.#vote = { view, number: block.header.number, digest }
+    if (!this.#isValidator()) return
     if (!(await this.#remember())) return
 
     for (const type of ['prepare', 'commit'] as const) {
@@ -1014,17 +1017,18 @@ export class PBFTConsensus {
    * Short of that, `f + 1` requests for views above our own make us join them.
    */
   async #countViewChange(msg: ViewChangeMessage): Promise<void> {
-    const key = msg.newView.toString()
-    if (!this.#viewChanges.has(key)) {
-      this.#viewChanges.set(key, new Map())
-    }
-    // Dedup by sender: a single validator (Byzantine or just re-broadcasting)
-    // must not be able to count more than once toward the quorum.
-    this.#viewChanges.get(key)!.set(toHex(msg.from), msg)
+    if (!this.#validators.has(msg.from)) return
+    const sender = toHex(msg.from)
+    // One message per sender, for the highest view it asked for: a validator
+    // that asks for a view takes no part in any before it, and one that signs
+    // requests for ever more views must not fill our memory with them.
+    const held = this.#viewChanges.get(sender)
+    if (held && held.newView > msg.newView) return
+    this.#viewChanges.set(sender, msg)
 
-    const count = this.#viewChanges.get(key)!.size
-    if (count >= this.#validators.quorumSize()) {
-      await this.#doViewChange(msg.newView)
+    const requests = [...this.#viewChanges.values()].filter(({ newView }) => newView === msg.newView)
+    if (requests.length >= this.#validators.quorumSize()) {
+      await this.#doViewChange(msg.newView, requests)
       return
     }
 
@@ -1044,16 +1048,11 @@ export class PBFTConsensus {
    */
   #viewToJoin(): bigint | null {
     if (!this.#running) return null
-    // A validator only ever moves on, so its highest request is where it is now.
-    const wanted = new Map<string, bigint>()
-    for (const requests of this.#viewChanges.values()) {
-      for (const [sender, { newView }] of requests) {
-        if (newView <= this.#view || newView <= this.#viewChangeTarget) continue
-        if (newView > (wanted.get(sender) ?? 0n)) wanted.set(sender, newView)
-      }
-    }
-    if (wanted.size <= this.#validators.maxFaults) return null
-    return [...wanted.values()].reduce((a, b) => (b < a ? b : a))
+    const wanted = [...this.#viewChanges.values()] // one per sender
+      .map(({ newView }) => newView)
+      .filter((newView) => newView > this.#view && newView > this.#viewChangeTarget)
+    if (wanted.length <= this.#validators.maxFaults) return null
+    return wanted.reduce((a, b) => (b < a ? b : a))
   }
 
   /**
@@ -1074,30 +1073,11 @@ export class PBFTConsensus {
     const verified = await this.#verifyViewChangeQuorum(msg.view, msg.viewChanges)
     if (!verified || msg.view <= this.#view) return
 
-    // Seed `#viewChanges` with the verified quorum so `#doViewChange`
-    // captures it into `#viewJustification` exactly as it would for a
-    // quorum won live through `#handleViewChange` (raijin#53: without this,
-    // a node that only ever catches up via NEW-VIEW never has a
-    // justification of its own to hand onward -- to a straggler probing it
-    // with a stale VIEW-CHANGE, or in a further re-broadcast/export -- even
-    // though the quorum it just verified is exactly as real as one it
-    // would have collected live).
-    this.#seedViewChangeQuorum(msg.view, verified)
-    await this.#doViewChange(msg.view)
-  }
-
-  /**
-   * Seed `#viewChanges[view]` with an externally-supplied, already-verified
-   * VIEW-CHANGE quorum so the upcoming `#doViewChange(view)` call captures
-   * it into `#viewJustification` the same way it would a quorum won live
-   * through `#handleViewChange`. Shared by `#handleNewView` and
-   * `importSyncState` — both hand `#doViewChange` a quorum that arrived by
-   * some means other than one-by-one gossip.
-   */
-  #seedViewChangeQuorum(view: bigint, viewChanges: ViewChangeMessage[]): void {
-    const map = new Map<string, ViewChangeMessage>()
-    for (const vc of viewChanges) map.set(toHex(vc.from), vc)
-    this.#viewChanges.set(view.toString(), map)
+    // Passed on, so that it becomes our `#viewJustification` exactly as a quorum
+    // won live through `#handleViewChange` would (raijin#53: without this, a
+    // node that only ever catches up via NEW-VIEW never has a justification of
+    // its own to hand onward).
+    await this.#doViewChange(msg.view, verified)
   }
 
   /**
@@ -1212,39 +1192,63 @@ export class PBFTConsensus {
     if (sameKeys(next, this.#validators.all())) return
     this.#validators = new ValidatorSet(next)
     this.#prepared = null
+    this.#prepares.clear()
+    this.#commits.clear()
     this.#viewChanges.clear()
     this.#pendingPrepares.clear()
     this.#pendingCommits.clear()
-    this.#pendingPrePrepares.clear()
+    this.#nextPrePrepare = null
   }
 
   // ── Prepare/Commit collection ───────────────────────────────────────
 
-  async #addPrepare(msg: PrepareMessage): Promise<void> {
-    if (msg.view !== this.#view) return // counted per view; this one is over
-    const key = this.#roundKey(msg.sequence, msg.digest)
-    if (!this.#prepares.has(key)) {
-      this.#prepares.set(key, new Map())
-    }
-    // Dedup by sender: keyed by validator hex, so a resend or a buffered
-    // replay of the same vote never counts twice toward quorum.
-    this.#prepares.get(key)!.set(toHex(msg.from), msg)
+  /**
+   * Hold a vote of the current round if it can still count, and return the votes
+   * held for the same block.
+   *
+   * One vote per validator: a correct one votes for one block per round, and one
+   * that signs votes for ever more blocks must not fill our memory with them. It
+   * can only replace its own vote. Once a block is pending, only votes for that
+   * block count; before that, a validator's latest vote stands, since the
+   * proposal it is for may still be on its way.
+   */
+  #holdVote<M extends PrepareMessage | CommitMessage>(held: Map<string, M>, msg: M): M[] {
+    // Our own vote may be out of date after signing and saving it, and a
+    // buffered one after replaying those before it.
+    if (msg.view !== this.#view || msg.sequence !== this.#sequence) return []
+    if (!this.#validators.has(msg.from)) return [] // our own, if we are not in the set
+    const { digest } = msg
+    if (this.#pendingDigest ? !equal(digest, this.#pendingDigest) : this.#isLastFinalized(digest)) return []
+    // Keyed by sender, so a resend or a buffered replay of the same vote never
+    // counts twice toward quorum.
+    held.set(toHex(msg.from), msg)
+    return this.#votesFor(held, digest)
+  }
 
-    // Check quorum
-    if (this.#prepares.get(key)!.size >= this.#validators.quorumSize()) {
+  /** The votes held for a block in the current round. */
+  #votesFor<M extends PrepareMessage | CommitMessage>(held: Map<string, M>, digest: Uint8Array): M[] {
+    return [...held.values()].filter((vote) => vote.sequence === this.#sequence && equal(vote.digest, digest))
+  }
+
+  #isLastFinalized(digest: Uint8Array): boolean {
+    return this.#lastFinalizedDigest !== null && equal(digest, this.#lastFinalizedDigest)
+  }
+
+  async #addPrepare(msg: PrepareMessage): Promise<void> {
+    if (this.#holdVote(this.#prepares, msg).length >= this.#validators.quorumSize()) {
       await this.#onPrepared(msg)
     }
   }
 
   /** Whether a vote is for the very block this node is deciding on. A quorum
    *  for some other block says nothing about ours. */
-  #isForPending(vote: PrepareMessage | CommitMessage): boolean {
+  #isForPending(vote: PrePrepareMessage | PrepareMessage | CommitMessage): boolean {
     return vote.sequence === this.#sequence
       && this.#pendingDigest !== null
       && equal(vote.digest, this.#pendingDigest)
   }
 
-  async #onPrepared(vote: PrepareMessage): Promise<void> {
+  async #onPrepared(vote: PrepareMessage | PrePrepareMessage): Promise<void> {
     if (this.#phase !== PBFTPhase.PrePrepared || !this.#pendingBlock) return
     if (!this.#isForPending(vote) || !this.#votesIn(vote.view)) return
     this.#phase = PBFTPhase.Prepared
@@ -1257,8 +1261,15 @@ export class PBFTConsensus {
       sequence,
       digest,
       block: copyBlock(this.#pendingBlock),
-      prepares: [...this.#prepares.get(this.#roundKey(sequence, digest))!.values()],
+      prepares: this.#votesFor(this.#prepares, digest),
     })
+
+    if (!this.#isValidator()) {
+      // No COMMIT of our own to count, but there may be a quorum already.
+      const commits = this.#votesFor(this.#commits, digest)
+      if (commits.length >= this.#validators.quorumSize()) await this.#onCommitted(vote)
+      return
+    }
 
     // Sign the digest and send COMMIT (signed before saving, like a PREPARE)
     const signature = await this.#signVote('commit', view, sequence, digest)
@@ -1270,20 +1281,12 @@ export class PBFTConsensus {
   }
 
   async #addCommit(msg: CommitMessage): Promise<void> {
-    if (msg.view !== this.#view) return
-    const key = this.#roundKey(msg.sequence, msg.digest)
-    if (!this.#commits.has(key)) {
-      this.#commits.set(key, new Map())
-    }
-    this.#commits.get(key)!.set(toHex(msg.from), msg)
-
-    // Check quorum
-    if (this.#commits.get(key)!.size >= this.#validators.quorumSize()) {
+    if (this.#holdVote(this.#commits, msg).length >= this.#validators.quorumSize()) {
       await this.#onCommitted(msg)
     }
   }
 
-  async #onCommitted(vote: CommitMessage): Promise<void> {
+  async #onCommitted(vote: PrePrepareMessage | PrepareMessage | CommitMessage): Promise<void> {
     if (this.#phase !== PBFTPhase.Prepared) return
     if (!this.#pendingBlock || !this.#isForPending(vote)) return
     this.#phase = PBFTPhase.Committed
@@ -1398,14 +1401,13 @@ export class PBFTConsensus {
 
     // A PRE-PREPARE for the round right after this one may have arrived
     // while we were still finishing this round and been buffered rather
-    // than accepted (see `#handlePrePrepare` and `#pendingPrePrepares`'s
+    // than accepted (see `#handlePrePrepare` and `#nextPrePrepare`'s
     // docs, raijin#47). Now that we're idle again, replay it through the
     // normal, fully-verifying `#handlePrePrepare` path -- nothing here is
     // trusted merely because it was buffered.
-    const nextKey = this.#bufferKey(this.#view, finalizedSequence + 1n)
-    const bufferedPrePrepare = this.#pendingPrePrepares.get(nextKey)
-    if (bufferedPrePrepare) {
-      this.#pendingPrePrepares.delete(nextKey)
+    const bufferedPrePrepare = this.#nextPrePrepare
+    this.#nextPrePrepare = null
+    if (bufferedPrePrepare?.view === this.#view && bufferedPrePrepare.sequence === finalizedSequence + 1n) {
       await this.#handlePrePrepare(bufferedPrePrepare.from, bufferedPrePrepare)
     }
 
@@ -1430,6 +1432,10 @@ export class PBFTConsensus {
    * must not go back to it.
    */
   async #requestViewChange(wanted = this.#view + 1n): Promise<void> {
+    // Not a validator: nobody counts our request, so we go on following this
+    // view until the validators leave it.
+    if (!this.#isValidator()) return this.#startViewTimer()
+
     const newView = wanted > this.#viewChangeTarget ? wanted : this.#viewChangeTarget
     const sequence = this.#sequence
     // From this line on we no longer vote in any view before `newView`, so
@@ -1502,7 +1508,7 @@ export class PBFTConsensus {
   }
 
   /**
-   * Enter `newView`, for which `#viewChanges` holds a verified quorum.
+   * Enter `newView`, which `justification`, a verified quorum, entitles us to.
    *
    * If this node leads it, it re-proposes the block its quorum obliges it to
    * (see `permits`), or failing that one it prepared itself, without waiting
@@ -1512,24 +1518,15 @@ export class PBFTConsensus {
    *
    * `mayPropose` false suppresses the re-proposal (see `importSyncState`).
    */
-  async #doViewChange(newView: bigint, mayPropose = true): Promise<void> {
-    // Taken before the wait below, which can end in a change of validators and
-    // then clears `#viewChanges`. Peers still on this height can use it.
-    const justifying = this.#viewChanges.get(newView.toString())
-
+  async #doViewChange(newView: bigint, justification: ViewChangeMessage[], mayPropose = true): Promise<void> {
     // A block that reached its COMMIT quorum is decided; let it finish
     // applying before the round it belongs to is cleared.
     if (this.#applyingBlock) await this.whenIdle()
     if (newView <= this.#view) return
 
-    // Keep the quorum that justifies `newView`, because `#viewChanges` is
-    // cleared below — this is the durable copy `exportSyncState` hands to a
-    // rejoining/behind peer (see `#viewJustification`'s docs). Populated
-    // either by a quorum won live through `#handleViewChange`, or (for
-    // `importSyncState`) by the externally-supplied quorum it seeds into
-    // `#viewChanges` after independently verifying it — both are real,
-    // verified quorums by the time they reach here.
-    this.#viewJustification = justifying ? [...justifying.values()] : []
+    // The durable copy that `exportSyncState` hands to a rejoining/behind peer
+    // (see `#viewJustification`'s docs).
+    this.#viewJustification = justification
 
     // Announce the completed view change (raijin#53): previously nothing
     // ever produced a NEW-VIEW message, so a node on the far side of a
@@ -1566,7 +1563,7 @@ export class PBFTConsensus {
     // anything sitting in this buffer.
     this.#pendingPrepares.clear()
     this.#pendingCommits.clear()
-    this.#pendingPrePrepares.clear()
+    this.#nextPrePrepare = null
 
     const next = this.#lastFinalizedNumber + 1n
     const own = this.#prepared?.block.header.number === next ? this.#prepared : null
@@ -1628,8 +1625,8 @@ export class PBFTConsensus {
   }
 
   /** Buffer one authenticated, out-of-order PREPARE or COMMIT, deduped by
-   *  sender (same rule as the live `#prepares`/`#commits` maps: a resend
-   *  must not occupy two slots or count twice once replayed), and limited to
+   *  sender (same rule as the live `#prepares`/`#commits`: a resend must not
+   *  occupy two slots or count twice once replayed), and limited to
    *  `MAX_BUFFERED_SEQUENCES` per sender. */
   #bufferVote<M extends PrepareMessage | CommitMessage>(
     buffer: Map<string, Map<string, M>>,
@@ -1680,14 +1677,19 @@ export class PBFTConsensus {
 
   // ── Helpers ─────────────────────────────────────────────────────────
 
+  /**
+   * Whether this node may vote. One that is not in the set in use, such as a
+   * validator that has been removed, follows the others without voting: it
+   * finalizes on their quorum alone, and its own votes must not stand in for one
+   * of them.
+   */
+  #isValidator(): boolean {
+    return this.#validators.has(this.#identity)
+  }
+
   /** Whether this node is in `view` and has not asked to leave it. */
   #votesIn(view: bigint): boolean {
     return view === this.#view && this.#viewChangeTarget <= view
-  }
-
-  /** The key `#prepares`/`#commits` are bucketed by. */
-  #roundKey(sequence: bigint, digest: Uint8Array): string {
-    return `${sequence}:${toHex(digest)}`
   }
 
   /** Header bytes the consensus digest is taken over. Shared with
