@@ -16,6 +16,8 @@ export type { ByzantineTestNodeConfig } from './nodes/byzantine-node.js'
 export { PartitionableNetwork } from './network/partitionable-network.js'
 export type { DeliveryOrder, DeliveryRecord } from './network/partitionable-network.js'
 export { SeededPRNG } from './network/seeded-prng.js'
+export { drainUntilIdle } from './network/drain.js'
+export { cryptoIdle } from './crypto-activity.js'
 
 // Checkers
 export { NoForkChecker } from './checkers/no-fork.js'

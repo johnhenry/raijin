@@ -12,6 +12,7 @@ import { ValidatorNode, kvCheckpointStore, type CheckpointStore } from '@johnhen
 import type { ConsensusMessage } from '@johnhenry/raijin-consensus'
 import { RaijinTestNode } from '../src/nodes/raijin-test-node.js'
 import { PartitionableNetwork } from '../src/network/partitionable-network.js'
+import { drainUntilIdle } from '../src/network/drain.js'
 import { MockTimer, mockSign, mockVerifier, makeTestKey } from '../../consensus/test/helpers.js'
 
 type Id = 'a' | 'b' | 'c' | 'd'
@@ -77,10 +78,7 @@ class Chain {
   }
 
   async settle(): Promise<void> {
-    for (let quiet = 0; quiet < 6;) {
-      quiet = (await this.network.drainAll()) ? 0 : quiet + 1
-      await new Promise((r) => setTimeout(r, 1))
-    }
+    await drainUntilIdle(this.network)
   }
 
   async wait(ms: number): Promise<void> {

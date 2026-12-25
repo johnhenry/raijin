@@ -15,6 +15,8 @@ import {
 import { ValidatorNode } from '@johnhenry/raijin-validator'
 import { InMemoryStateStore } from '@johnhenry/raijin-core'
 import { PartitionableNetwork } from '../src/network/partitionable-network.js'
+import { drainUntilIdle } from '../src/network/drain.js'
+import { cryptoIdle } from '../src/crypto-activity.js'
 import { RaijinTestNode } from '../src/nodes/raijin-test-node.js'
 import { MockTimer, mockSign, mockVerifier, makeTestKey } from '../src/index.js'
 
@@ -67,10 +69,7 @@ describe('genesis', () => {
     const leader = nodes.find((n) => n.node.consensus.isLeader)!
     await leader.submitTx(funded, keys[0], 5n, 0n)
     expect(await leader.proposeBlock()).not.toBeNull()
-    await net.drainAll()
-    for (let i = 0; i < 40 && nodes.some((n) => !n.latestBlock); i++) {
-      await new Promise((r) => setTimeout(r, 5)); await net.drainAll()
-    }
+    await drainUntilIdle(net)
     for (const n of nodes) {
       expect(n.latestBlock, n.id).not.toBeNull()
       expect(n.latestBlock!.header.number).toBe(1n)
@@ -84,7 +83,7 @@ describe('genesis', () => {
     const bad = build(net, timer, 0, genesisOf({ accounts: [{ address: funded, balance: 999999n }] }), pinned)
     await expect(bad.node.ready()).rejects.toThrow(/genesis mismatch/i)
     bad.start()
-    await new Promise((r) => setTimeout(r, 10))
+    await cryptoIdle()
     expect(bad.node.running).toBe(false)
     // and ValidatorNode.create rejects outright
     await expect(ValidatorNode.create({
@@ -112,7 +111,7 @@ describe('genesis', () => {
     if (!leader.node.consensus.isLeader) return // leader rotation put the odd node first; covered by hash inequality
     await leader.submitTx(funded, keys[0], 5n, 0n)
     await leader.proposeBlock()
-    for (let i = 0; i < 40; i++) { await new Promise((r) => setTimeout(r, 5)); await net.drainAll() }
+    await drainUntilIdle(net)
     for (const n of honest) expect(n.latestBlock, n.id).not.toBeNull()
     expect(odd.latestBlock).toBeNull()
   })
@@ -132,7 +131,7 @@ describe('genesis', () => {
     })
     expect(() => fresh.start()).toThrow(/fetchGenesis/)
     const p = fresh.fetchGenesis({ timeoutMs: 1000 })
-    for (let i = 0; i < 20; i++) { await new Promise((r) => setTimeout(r, 5)); await net.drainAll() }
+    await drainUntilIdle(net)
     const g = await p
     expect(equal(await genesisHash(g), pinned)).toBe(true)
     expect(equal(await blockHash(fresh.genesisBlock!), pinned)).toBe(true)
@@ -153,7 +152,7 @@ describe('genesis', () => {
     })
     const p = fresh.fetchGenesis({ timeoutMs: 1000 })
     const settled = p.then(() => 'ok', (e) => String(e))
-    for (let i = 0; i < 10; i++) { await new Promise((r) => setTimeout(r, 5)); await net.drainAll() }
+    await drainUntilIdle(net)
     timer.advance(1500)
     expect(await settled).toMatch(/no peer served a genesis/)
     expect(fresh.genesis).toBeNull()

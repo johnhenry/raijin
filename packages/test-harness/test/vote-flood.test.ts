@@ -17,6 +17,7 @@ import type { ConsensusMessage } from '@johnhenry/raijin-consensus'
 // The source, as in `orchestrator.ts`: one build, one `epoch()`.
 import { PBFTConsensus, ValidatorSet } from '../../consensus/src/index.js'
 import { MockTimer, ByzantinePeer, mockSign, mockVerifier, makeTestKey, EMPTY_TX_ROOT } from '../../consensus/test/helpers.js'
+import { cryptoIdle } from '../src/crypto-activity.js'
 import { PartitionableNetwork } from '../src/network/partitionable-network.js'
 import { SeededPRNG } from '../src/network/seeded-prng.js'
 
@@ -139,15 +140,12 @@ class Cluster {
   /** Deliver everything, or only so many messages: the others will be late. */
   async settle(limit = Infinity): Promise<void> {
     let delivered = 0
-    for (let quiet = 0; quiet < 4 && delivered < limit;) {
-      if (await this.network.deliver()) {
-        quiet = 0
-        delivered++
-        continue
-      }
-      quiet++
-      await new Promise((r) => setTimeout(r, 1))
-    }
+    let before: number
+    do {
+      await cryptoIdle()
+      before = delivered
+      while (delivered < limit && await this.network.deliver()) delivered++
+    } while (delivered > before)
   }
 
   async blockAfter(tip: Block | null, proposer: Uint8Array, timestamp: number): Promise<Block> {
