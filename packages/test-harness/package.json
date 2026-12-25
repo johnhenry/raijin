@@ -9,8 +9,8 @@
   },
   "dependencies": {
     "@johnhenry/raijin-core": "^0.2.0",
-    "@johnhenry/raijin-consensus": "^0.4.0",
-    "@johnhenry/raijin-validator": "^0.4.0"
+    "@johnhenry/raijin-consensus": "^0.5.0",
+    "@johnhenry/raijin-validator": "^0.5.0"
   },
   "devDependencies": {
     "vitest": "^5.1.2",
