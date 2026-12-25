@@ -52,7 +52,7 @@ const run = async (restarting: string[]) => {
   const delivered = () => orch.network.deliveryLog.some((m) => m.type === 'pre-prepare' && m.to === toHex(b))
   while (!delivered()) await orch.network.deliver()
   for (const to of [a, c]) orch.network.addDelay(b, to, 60000)
-  while (await orch.network.deliver()) { /* everything that is not delayed */ }
+  await orch.drainFully() // everything that is not delayed
   expect(ids.map((id) => orch.nodes.get(id)!.finalizedBlocks.length)).toEqual([0, 1, 0, 0])
 
   for (const id of restarting) await restart(id)
@@ -62,7 +62,7 @@ const run = async (restarting: string[]) => {
   for (const from of [b]) for (const to of [a, c, d]) orch.network.addDelay(from, to, 60000)
   await orch.nodes.get('a')!.submitTx(c, d, 7n, 0n).catch(() => {})
   await orch.nodes.get('a')!.proposeBlock().catch(() => {})
-  while (await orch.network.deliver()) { /* likewise */ }
+  await orch.drainFully() // likewise
   return { orch, ids }
 }
 
@@ -86,11 +86,7 @@ it('after the restarts, the others finish the block that b finalized', async () 
   // Not in view 1: b leads it, and has nothing left to decide at this height.
   for (let views = 0; views < 6 && !done(); views++) {
     orch.timer.advance(20000)
-    for (let quiet = 0; quiet < 25;) {
-      if (await orch.network.deliver()) quiet = 0
-      else quiet++
-      await new Promise((r) => setTimeout(r, 2))
-    }
+    await orch.drainFully()
   }
   for (const id of ids) expect(first(id)?.header.txRoot, id).toEqual(first('b').header.txRoot)
 })

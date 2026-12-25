@@ -17,6 +17,7 @@ import type { ConsensusMessage } from '@johnhenry/raijin-consensus'
 import { PBFTConsensus, ValidatorSet } from '../../consensus/src/index.js'
 import { MockTimer, mockSign, mockVerifier, makeTestKey, EMPTY_TX_ROOT } from '../../consensus/test/helpers.js'
 import { PartitionableNetwork } from '../src/network/partitionable-network.js'
+import { drainUntilIdle } from '../src/network/drain.js'
 import { SeededPRNG } from '../src/network/seeded-prng.js'
 
 const VIEW_TIMEOUT = 10_000
@@ -99,11 +100,7 @@ class Cluster {
 
   /** Deliver until nothing more comes, also not from work still going on. */
   async settle(): Promise<void> {
-    for (let quiet = 0; quiet < 6;) {
-      if (await this.network.drainAll()) quiet = 0
-      else quiet++
-      await new Promise((r) => setTimeout(r, 1))
-    }
+    await drainUntilIdle(this.network)
   }
 
   async wait(ms: number, members = this.members): Promise<void> {

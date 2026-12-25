@@ -16,6 +16,7 @@ import {
   type GenesisConfig,
 } from '@johnhenry/raijin-core'
 import { kvCheckpointStore, type CheckpointStore } from '@johnhenry/raijin-validator'
+import { cryptoIdle } from '../src/crypto-activity.js'
 import { PartitionableNetwork } from '../src/network/partitionable-network.js'
 import { RaijinTestNode } from '../src/nodes/raijin-test-node.js'
 import { MockTimer, mockSign, mockVerifier, makeTestKey } from '../src/index.js'
@@ -49,9 +50,7 @@ function boot(
 async function mine(n: RaijinTestNode, nonce: bigint) {
   await n.submitTx(funded, key, 5n, nonce)
   expect(await n.proposeBlock()).not.toBeNull()
-  for (let i = 0; i < 50 && (n.latestBlock?.header.number ?? 0n) < nonce + 1n; i++) {
-    await new Promise((r) => setTimeout(r, 5))
-  }
+  await cryptoIdle()
 }
 
 /** Up, but proposing nothing, although this single validator always leads. */
