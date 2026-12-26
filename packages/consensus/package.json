@@ -1,6 +1,6 @@
 {
   "name": "@johnhenry/raijin-consensus",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "PBFT consensus and leader rotation for the Raijin mesh rollup",
   "repository": {
     "type": "git",
