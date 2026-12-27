@@ -31,6 +31,20 @@ async function sameRoot(a: StateStore, b: StateStore, msg: string): Promise<void
 
 const k = (...b: number[]) => new Uint8Array(b)
 
+/**
+ * WebKit on Linux refuses about 1 in 100 Ed25519 keys with an `OperationError`, and makes the next one
+ * (https://bugs.webkit.org/show_bug.cgi?id=307095), so it is tried up to 5 times. Any other error is thrown at once.
+ */
+async function generateKeyPair(): Promise<CryptoKeyPair> {
+  for (let tries = 1; ; tries += 1) {
+    try {
+      return await globalThis.crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify']) as CryptoKeyPair
+    } catch (err) {
+      if (tries === 5 || (err as Error | undefined)?.name !== 'OperationError') throw err
+    }
+  }
+}
+
 /** Throws if `create()`'s store deviates from `InMemoryStateStore` semantics. */
 export async function checkStateStoreConformance(opts: StateStoreConformanceOptions): Promise<void> {
   const ref = new InMemoryStateStore()
@@ -86,7 +100,7 @@ export async function checkStateStoreConformance(opts: StateStoreConformanceOpti
   }
 
   // The StateMachine produces identical roots over this store and the reference.
-  const pair = (await globalThis.crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify'])) as CryptoKeyPair
+  const pair = await generateKeyPair()
   const who = new Uint8Array(await globalThis.crypto.subtle.exportKey('raw', pair.publicKey))
   const dest = new Uint8Array(32).fill(8)
   const unsigned: Transaction = {
