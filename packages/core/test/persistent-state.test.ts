@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, vi } from 'vitest'
 import {
   PersistentStateStore,
   MemoryKVBackend,
@@ -174,6 +174,28 @@ describe('PersistentStateStore', () => {
 describe('checkStateStoreConformance', () => {
   it('passes for InMemoryStateStore itself', async () => {
     await checkStateStoreConformance({ create: () => new InMemoryStateStore() })
+  })
+
+  it('passes when the browser refuses single keys, and stops at any other error', async () => {
+    const generateKey = vi.spyOn(globalThis.crypto.subtle, 'generateKey')
+    const refuse = (times: number, name: string) => {
+      generateKey.mockReset()
+      for (let i = 0; i < times; i += 1) generateKey.mockRejectedValueOnce(new DOMException('refused', name))
+    }
+    const check = () => checkStateStoreConformance({ create: () => new InMemoryStateStore() })
+    try {
+      refuse(4, 'OperationError')
+      await check()
+      expect(generateKey).toHaveBeenCalledTimes(5)
+      refuse(5, 'OperationError')
+      await expect(check()).rejects.toMatchObject({ name: 'OperationError' })
+      expect(generateKey).toHaveBeenCalledTimes(5)
+      refuse(1, 'NotSupportedError')
+      await expect(check()).rejects.toMatchObject({ name: 'NotSupportedError' })
+      expect(generateKey).toHaveBeenCalledTimes(1)
+    } finally {
+      generateKey.mockRestore()
+    }
   })
 
   it('fails a store whose root ignores a value', async () => {
