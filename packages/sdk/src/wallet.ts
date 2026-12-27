@@ -58,6 +58,20 @@ export interface ImportOptions {
   extractable?: boolean
 }
 
+/**
+ * WebKit on Linux refuses about 1 in 100 Ed25519 keys with an `OperationError`, and makes the next one
+ * (https://bugs.webkit.org/show_bug.cgi?id=307095), so it is tried up to 5 times. Any other error is thrown at once.
+ */
+async function generateKeyPair(extractable: boolean): Promise<CryptoKeyPair> {
+  for (let tries = 1; ; tries += 1) {
+    try {
+      return await globalThis.crypto.subtle.generateKey('Ed25519', extractable, ['sign', 'verify']) as CryptoKeyPair
+    } catch (err) {
+      if (tries === 5 || (err as Error | undefined)?.name !== 'OperationError') throw err
+    }
+  }
+}
+
 export class Wallet implements TransactionSigner {
   #privateKey: CryptoKey
   #publicKeyBytes: Uint8Array
@@ -73,11 +87,7 @@ export class Wallet implements TransactionSigner {
    */
   static async generate(opts: GenerateOptions = {}): Promise<Wallet> {
     const extractable = opts.extractable ?? false
-    const keyPair = await globalThis.crypto.subtle.generateKey(
-      'Ed25519',
-      extractable,
-      ['sign', 'verify'],
-    ) as CryptoKeyPair
+    const keyPair = await generateKeyPair(extractable)
 
     const privateKey = keyPair.privateKey
     const publicKeyRaw = await globalThis.crypto.subtle.exportKey('raw', keyPair.publicKey)

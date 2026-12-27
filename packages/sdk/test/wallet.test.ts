@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, vi } from 'vitest'
 import { encodeTx, verifyEd25519 } from '@johnhenry/raijin-core'
 import { Wallet } from '../src/wallet.js'
 
@@ -15,6 +15,27 @@ describe('Wallet', () => {
     const w1 = await Wallet.generate()
     const w2 = await Wallet.generate()
     expect(w1.publicKey).not.toEqual(w2.publicKey)
+  })
+
+  it('tries again when a key is refused, up to 5 times', async () => {
+    const generateKey = vi.spyOn(globalThis.crypto.subtle, 'generateKey')
+    const refuse = (times: number, name: string) => {
+      generateKey.mockReset()
+      for (let i = 0; i < times; i += 1) generateKey.mockRejectedValueOnce(new DOMException('refused', name))
+    }
+    try {
+      refuse(4, 'OperationError')
+      expect((await Wallet.generate()).publicKey.length).toBe(32)
+      expect(generateKey).toHaveBeenCalledTimes(5)
+      refuse(5, 'OperationError')
+      await expect(Wallet.generate()).rejects.toMatchObject({ name: 'OperationError' })
+      expect(generateKey).toHaveBeenCalledTimes(5)
+      refuse(1, 'NotSupportedError')
+      await expect(Wallet.generate()).rejects.toMatchObject({ name: 'NotSupportedError' })
+      expect(generateKey).toHaveBeenCalledTimes(1)
+    } finally {
+      generateKey.mockRestore()
+    }
   })
 
   it('signs a message', async () => {
