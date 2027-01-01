@@ -11,9 +11,9 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@johnhenry/raijin-core": "^0.2.1",
-    "@johnhenry/raijin-consensus": "^0.5.0",
-    "@johnhenry/raijin-validator": "^0.5.0"
+    "@johnhenry/raijin-core": "^0.3.0",
+    "@johnhenry/raijin-consensus": "^0.6.0",
+    "@johnhenry/raijin-validator": "^0.6.0"
   },
   "devDependencies": {
     "vitest": "^5.1.2",

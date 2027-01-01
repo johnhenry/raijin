@@ -1,5 +1,16 @@
 # @johnhenry/raijin-mempool
 
+## 0.2.0
+
+### Minor Changes
+
+- 140d3e9: Needs Node 26 or newer. In browsers nothing changes.
+
+### Patch Changes
+
+- Updated dependencies [140d3e9]
+  - @johnhenry/raijin-core@0.3.0
+
 ## 0.1.2
 
 ### Patch Changes

@@ -1,6 +1,6 @@
 {
   "name": "@johnhenry/raijin-core",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "State machine, blocks, and transactions for the Raijin mesh rollup",
   "repository": {
     "type": "git",
