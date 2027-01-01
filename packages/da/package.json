@@ -1,6 +1,6 @@
 {
   "name": "@johnhenry/raijin-da",
-  "version": "0.0.4",
+  "version": "0.0.5",
   "description": "Data availability abstraction with pluggable backends for the Raijin mesh rollup",
   "repository": {
     "type": "git",
@@ -33,7 +33,7 @@
     "node": ">=26.0.0"
   },
   "dependencies": {
-    "@johnhenry/raijin-core": "^0.2.1"
+    "@johnhenry/raijin-core": "^0.3.0"
   },
   "peerDependencies": {
     "viem": "^2"

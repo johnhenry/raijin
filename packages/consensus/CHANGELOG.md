@@ -1,5 +1,16 @@
 # @johnhenry/raijin-consensus
 
+## 0.6.0
+
+### Minor Changes
+
+- 140d3e9: Needs Node 26 or newer. In browsers nothing changes.
+
+### Patch Changes
+
+- Updated dependencies [140d3e9]
+  - @johnhenry/raijin-core@0.3.0
+
 ## 0.5.0
 
 ### Minor Changes

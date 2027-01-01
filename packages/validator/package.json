@@ -1,6 +1,6 @@
 {
   "name": "@johnhenry/raijin-validator",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Composition root wiring core, consensus, and mempool into a runnable validator node",
   "repository": {
     "type": "git",
@@ -32,9 +32,9 @@
     "node": ">=26.0.0"
   },
   "dependencies": {
-    "@johnhenry/raijin-core": "^0.2.0",
-    "@johnhenry/raijin-consensus": "^0.5.0",
-    "@johnhenry/raijin-mempool": "^0.1.2"
+    "@johnhenry/raijin-core": "^0.3.0",
+    "@johnhenry/raijin-consensus": "^0.6.0",
+    "@johnhenry/raijin-mempool": "^0.2.0"
   },
   "devDependencies": {
     "typescript": "^5.7",
