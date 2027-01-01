@@ -9,7 +9,7 @@ npm ci
 npm run build   # examples import the built packages via workspace links
 ```
 
-Node ≥ 24 (example 07 uses Web Crypto Ed25519).
+Node ≥ 26 (example 07 uses Web Crypto Ed25519).
 
 ## The examples
 
