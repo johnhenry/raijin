@@ -15,7 +15,7 @@ npm install @johnhenry/raijin-sdk
 
 ## Things to know first
 
-- **`Wallet` needs Web Crypto Ed25519.** Node 20+ and current browsers have it; older environments throw at `Wallet.generate()`. The repo targets Node ≥ 24.
+- **`Wallet` needs Web Crypto Ed25519.** Node 26, which this package needs, and current browsers have it; older browsers throw at `Wallet.generate()`.
 - **Signatures cover `encodeTx(tx)` — everything except the signature itself.** Mutate any field after `buildTx()` and verification fails (that's the point).
 - **A receipt's `txHash` is `hash(encodeTxSigned(tx))`, not `hash(encodeTx(tx))`.** The canonical transaction identifier includes the signature, and it is the same value everywhere: receipt `txHash`, block `txRoot` leaves, and the mempool's dedup key. Signature *verification* still runs over the unsigned `encodeTx(tx)` bytes, because that is what was signed — the two encodings have different jobs, and only the signed one identifies a transaction. See "Correlating submissions with receipts" below.
 - **Nonce management is yours.** `buildTx()` takes an explicit `nonce`; fetch the account first (`(await client.getAccount(wallet.publicKey)).nonce`) or track it locally. A wrong nonce becomes a `revert` receipt, not an error at submit time.

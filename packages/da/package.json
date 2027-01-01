@@ -29,8 +29,11 @@
     "test:node": "node --test test/default-inflate.node.test.mjs"
   },
   "license": "MIT",
+  "engines": {
+    "node": ">=26.0.0"
+  },
   "dependencies": {
-    "@johnhenry/raijin-core": ">=0.1.0 <0.3.0"
+    "@johnhenry/raijin-core": "^0.2.1"
   },
   "peerDependencies": {
     "viem": "^2"
